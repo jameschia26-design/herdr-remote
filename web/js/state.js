@@ -35,6 +35,9 @@ let activeTab = null;
 // that predates it (and the demo worker) sends none, and then the ids carried on the agents
 // themselves are all there is to group by.
 let spaces = {workspaces: [], tabs: []};
+// Which sources answered their last `pane list`, as the relay reports it. Absent from an older
+// relay and from the demo worker, and an absent list simply means no notice.
+let hostHealth = [];
 
 // Settings — auto-detect relay when served from same origin
 const autoRelayUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;

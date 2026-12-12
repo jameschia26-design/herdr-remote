@@ -54,6 +54,8 @@ function handleMessage(msg) {
   if (msg.type === 'agents') {
     switchingSession = false;
     if (msg.spaces) spaces = msg.spaces;
+    // Older relays and the demo worker send none, which leaves the notice hidden.
+    hostHealth = Array.isArray(msg.hosts) ? msg.hosts : [];
     if (Array.isArray(msg.panes)) shellPanes = msg.panes;
     // Absent from an older relay and demo-worker, which is what keeps the attach button hidden.
     uploadMaxBytes = Number(msg.upload_max_bytes) > 0 ? Number(msg.upload_max_bytes) : 0;

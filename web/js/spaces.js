@@ -57,6 +57,7 @@ function selectionInside(el) {
 
 function render() {
   document.getElementById('agentCount').textContent = agents.length ? `${agents.length}` : '';
+  renderHostNotice();
   const rows = workspaceRows();
   rebuildNameMaps(rows);
   // A terminal that appears or goes away beside the open pane changes the strips, and this is every
@@ -78,6 +79,19 @@ function render() {
   restoreChipStripScroll(list, strips);
   markOpenCard();
   bindRowHandlers();
+}
+
+// A source that stopped answering: its panes have already left the list, and this is the only
+// thing that says why. "local" is this relay's own machine, which is worth naming differently.
+function renderHostNotice() {
+  const el = document.getElementById('hostNotice');
+  if (!el) return;
+  const down = (hostHealth || []).filter(h => !h.ok)
+    .map(h => (h.host === 'local' ? 'this machine' : h.host));
+  el.hidden = down.length === 0;
+  el.textContent = down.length
+    ? `no answer from ${down.join(', ')} — its panes are hidden until it answers`
+    : '';
 }
 
 // Which row is the open session. Only visible where the list stays up beside a session (the split

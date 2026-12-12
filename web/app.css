@@ -415,6 +415,12 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
    the one thing ordinary wrapping leaves alone -- an unbroken path or hash -- which is exactly what
    overflows on a 390px screen. The terminal is a read-only mirror, so nothing depends on a column
    staying at a fixed x. */
+.term-content .term-line { display: inline-block; max-width: 100%; }
+/* ^ Its own box, capped at the pane width. Without the cap, 35 lines of a live pane measured 951px
+   inside a 390px phone and `overflow-x: hidden` sliced their right edge -- text cut mid-glyph with
+   no scrollbar to say so. `pre-wrap` plus `overflow-wrap: anywhere` on the parent did not break
+   these: they are TUI rows padded out to a fixed column count. A scrollWidth check reads 0 in both
+   states because the clipping swallows the overflow, so measure the line boxes, not the scroller. */
 .term-content { flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 10px 12px; background: var(--term-bg); color-scheme: dark; font-family: var(--font-term); font-size: clamp(0.68rem, 2.7vw, 0.8rem); line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--term-text); -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
 .quick-actions { padding: 6px 10px; border-top: 1px solid var(--border); display: flex; gap: 5px; flex-wrap: wrap; flex-shrink: 0; }
 .quick-actions button { padding: 8px 12px; border-radius: 8px; border: none; font-size: 0.8rem; font-weight: 600; cursor: pointer; flex: 1; min-width: 70px; display: flex; align-items: center; justify-content: center; gap: 6px; }

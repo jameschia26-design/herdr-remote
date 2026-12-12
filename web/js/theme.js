@@ -159,8 +159,50 @@ function resetCustomTheme() {
   themeStatus(saved ? 'Custom colors cleared.' : 'Reset for this tab only; browser storage is unavailable.');
 }
 
+// Text size: one root font-size, so every rem in the stylesheet scales with it. Discreet steps, not
+// a slider: five legible sizes beat a free range nobody can land on twice. Applied here, in <head>,
+// because a saved size that lands after first paint makes the page jump.
+const TEXT_KEY = 'herdr_text_size';
+const TEXT_STEPS = [14, 16, 18, 20, 22];
+// 18px, not the browser's 16px: at 16 the phone terminal renders ~11px, which was the complaint.
+const TEXT_DEFAULT = 2;
+
+function textStep() {
+  try {
+    const raw = localStorage.getItem(TEXT_KEY);
+    // Number(null) is 0, so an absent key would otherwise read as "smallest step" and every new
+    // visitor would start at 14px instead of the 16px the stylesheet assumes.
+    if (raw === null) return TEXT_DEFAULT;
+    const step = Number(raw);
+    return Number.isInteger(step) && step >= 0 && step < TEXT_STEPS.length ? step : TEXT_DEFAULT;
+  } catch (e) { return TEXT_DEFAULT; }
+}
+
+function applyTextSize() {
+  const step = textStep();
+  document.documentElement.style.fontSize = TEXT_STEPS[step] + 'px';
+  const label = document.getElementById('textSizeValue');
+  if (label) label.textContent = Math.round(TEXT_STEPS[step] / 16 * 100) + '%';
+}
+
+function storeTextSize(step) {
+  try { localStorage.setItem(TEXT_KEY, String(step)); return true; } catch (e) { return false; }
+}
+
+function stepTextSize(delta) {
+  const next = Math.min(TEXT_STEPS.length - 1, Math.max(0, textStep() + delta));
+  storeTextSize(next);
+  applyTextSize();
+}
+
+function resetTextSize() {
+  storeTextSize(TEXT_DEFAULT);
+  applyTextSize();
+}
+
 function initThemeEditor() {
   applyTheme();
+  applyTextSize();
   const editor = document.getElementById('themePalette');
   // Preserve a prefilled example or a browser-restored draft until the user explicitly applies it.
   if (customTheme) editor.value = JSON.stringify(customTheme, null, 2);
@@ -182,4 +224,5 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   if (themePref() === 'auto') applyTheme();
 });
 applyTheme();
+applyTextSize();
 document.addEventListener('DOMContentLoaded', initThemeEditor);

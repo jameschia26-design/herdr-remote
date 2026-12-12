@@ -490,6 +490,8 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
 .keys-bar .tab-btn { padding: 3px 14px; font-size: 11px; }
 .keys-bar .presets-btn { margin-left: auto; background: none; border: none; color: var(--muted); font-size: 0.7rem; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; cursor: pointer; padding: 2px 4px; }
 .keys-bar .presets-btn[aria-pressed="true"] { color: var(--blue); }
+/* The pad switch's height, a shade narrower, so the jump key costs the pad no rows. */
+.keys-bar .keys-jump { margin-left: auto; padding: 1px 8px; font-size: 11px; line-height: 1.45; white-space: nowrap; }
 #ctrlPresets .ctrl-key { min-height: 32px; padding: 4px 2px; font-size: 11px; }
 .mod-key.armed { background: var(--blue); border-color: var(--blue); color: var(--on-accent); }
 /* Same reasoning as the pad, plus a two-word phrase has to wrap rather than clip at a third of

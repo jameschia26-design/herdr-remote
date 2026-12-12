@@ -282,6 +282,14 @@ class WebKeyPadTests(unittest.TestCase):
                     self.sent(),
                     [{"type": "send_keys", "pane_id": "w0:p1", "keys": [key]}])
 
+    def test_the_jump_key_sends_ctrl_end_in_one_tap(self):
+        """The scrolled-pane action used to be two taps inside a collapsed disclosure."""
+        self.page.evaluate("() => { window.__sent = []; }")
+        self.page.evaluate("() => document.getElementById('jumpEndBtn').click()")
+        self.assertEqual(
+            self.sent(),
+            [{"type": "send_keys", "pane_id": "w0:p1", "keys": ["ctrl+End"]}])
+
     def test_ctrl_home_and_ctrl_end_are_offered_as_presets(self):
         labels = self.page.evaluate("() => CTRL_PRESETS.map(p => p.label)")
         self.assertIn("Ctrl Home", labels)

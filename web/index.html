@@ -169,6 +169,12 @@ document.addEventListener('DOMContentLoaded', () => bind());
     <div class="keys-bar">
       <button class="tab-btn" id="tabKeys" aria-pressed="true" onclick="switchKeyTab('keys')">Keys</button>
       <button class="tab-btn" id="tabDigits" aria-pressed="false" onclick="switchKeyTab('digits')">123</button>
+      <!-- Ctrl+End is claude's own "jump to bottom" and the key it advertises with the scrolled
+           indicator. It was only reachable through the Presets disclosure, which is two taps and
+           collapsed by default, so the one action a scrolled pane begs for was the hardest to
+           find. It cannot take a pad cell: the inverted-T gap left of ↑ is a measured empty cell
+           (test_the_arrows_form_an_inverted_t), so it rides the bar the pad switch is on. -->
+      <button class="tab-btn keys-jump" id="jumpEndBtn" onclick="pressCtrl('Ctrl End')" title="Jump to the bottom of the output (Ctrl+End)" aria-label="Jump to the bottom of the output">End&nbsp;⤓</button>
       <button class="presets-btn" id="presetsBtn" aria-pressed="false" onclick="toggleCtrlPresets()">Presets <span id="ctrlChevron">▸</span></button>
     </div>
     <!-- Keys pad -->

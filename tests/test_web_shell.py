@@ -246,6 +246,9 @@ class WebShellPaneSessionTests(unittest.TestCase):
           handleMessage(s);
           window.__sent = [];
           paneProcess = {};
+          // The window and the dead-end flags travel with an open terminal; a test that paged back
+          // would otherwise hand the next one a window at the ceiling and no button to show.
+          paneLines = PANE_LINES_BASE; paneExhausted = false; paneRows = 0; userScrolledUp = false;
           ws = {readyState: 1, send: p => window.__sent.push(JSON.parse(p))};
         }""", SNAPSHOT)
 
@@ -261,18 +264,35 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.assertNotEqual(
             self.page.eval_on_selector(".history-btn", "e => getComputedStyle(e).display"), "none")
 
-    def test_scrollback_is_offered_where_there_is_a_ring_and_not_where_there_is_none(self):
-        """`canLoadMore` asks what a read could return, which is the one thing scrollback says.
+    def test_loading_older_is_not_gated_on_the_ring_field(self):
+        """The ring field is not a depth signal, and gating on it hid the way back.
 
-        It is NOT a way to tell an agent pane from a terminal -- the fixture's agent reports 0
-        because a pane on the alternate screen can, not because agent panes must. Nor is the answer
-        stable per pane on herdr 0.8.2: one measurement on this host had 9 of 10 agent panes
-        reporting a ring, a later one had all 9 reporting 0."""
-        self.page.evaluate("openTerminal('wE:p2')")
-        self.assertEqual(self.page.evaluate("paneScrollback()"), 693)
-        self.assertTrue(self.page.evaluate("canLoadMore()"))
-        self.page.evaluate("openTerminal('wE:pH')")
-        self.assertFalse(self.page.evaluate("canLoadMore()"))
+        Every pane on this host reports `scroll.max_offset_from_bottom: 0`, and one of them still
+        answered `pane read --lines 400 --source recent` with 399 rows, 398 non-blank (measured
+        07:4x, pane w6:p99). The mirror's own note above already recorded that the number is not
+        even stable for one pane, so "Load older" now follows what a bigger read could return."""
+        for pane in ("wE:p2", "wE:pH"):
+            with self.subTest(pane=pane):
+                self.page.evaluate("p => openTerminal(p)", pane)
+                self.assertTrue(self.page.evaluate("canLoadMore()"),
+                                "a pane reporting no ring was still refused a bigger read")
+
+    def test_a_read_that_returns_nothing_new_is_what_declares_the_dead_end(self):
+        """The only honest "nothing older": the bigger read came back with nothing more."""
+        got = self.page.evaluate("""p => {
+          openTerminal(p);
+          const window = paneLines;
+          noteReadRows(window);
+          const offered = canLoadMore();
+          loadMore();
+          noteReadRows(window);
+          return {window: window, offered: offered,
+                  exhausted: paneExhausted, again: canLoadMore()};
+        }""", "wE:p2")
+        self.assertEqual(got["window"], 400)
+        self.assertTrue(got["offered"])
+        self.assertTrue(got["exhausted"], "the dead end was not recorded")
+        self.assertFalse(got["again"], "the button stayed on after a read proved nothing older")
 
     def test_the_follow_read_carries_scrollback_whatever_ring_the_pane_has(self):
         """Which source is a question about THIS read, not about the pane -- and the answer is
@@ -315,6 +335,8 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; loadMore()")
         self.assertEqual([m["lines"] for m in self.sent()],
                          [self.page.evaluate("PANE_LINES_MAX")])
+        self.assertFalse(self.page.evaluate("paneExhausted"),
+                         "a tap with rows still behind it declared a dead end")
         self.page.evaluate("window.__sent = []; loadMore()")
         self.assertEqual(self.sent(), [], "a tap past the clamp asked herdr for a bigger window")
 
@@ -336,19 +358,27 @@ class WebShellPaneSessionTests(unittest.TestCase):
                          {"row": True, "button": True, "note": ""},
                          "a pane with a ring and window left to grow offered no control")
 
-        self.page.evaluate("loadMore(); userScrolledUp = true; renderMoreRow()")
+        # The bigger read comes back with the rows already on screen: that, and only that, is the
+        # clamp. A pane whose ring field says 0 gets the same treatment -- it is not evidence.
+        self.page.evaluate("""() => {
+          loadMore(); userScrolledUp = true; noteReadRows(PANE_LINES_BASE); renderMoreRow();
+        }""")
         self.assertEqual(self.more_row(),
                          {"row": True, "button": False,
                           "note": self.page.evaluate("MORE_EXHAUSTED")},
-                         "the clamp was reached and nothing said so")
+                         "a read proved the clamp was reached and nothing said so")
 
-        self.page.evaluate("openTerminal('wE:pH'); userScrolledUp = true; renderMoreRow()")
+        self.page.evaluate("""() => {
+          openTerminal('wE:pH'); userScrolledUp = true; renderMoreRow();
+        }""")
         self.assertEqual(self.more_row(),
-                         {"row": True, "button": False,
-                          "note": self.page.evaluate("MORE_NO_RING")},
-                         "a pane herdr keeps no ring for did not say why there is nothing older")
+                         {"row": True, "button": True, "note": ""},
+                         "a pane reporting no ring was told its history was gone without a read")
 
-        self.page.evaluate("userScrolledUp = false; renderMoreRow()")
+        # Back at the live screen with nothing older to buy: no row, no pixels spent on saying so.
+        self.page.evaluate("""() => {
+          loadMore(); noteReadRows(PANE_LINES_BASE); userScrolledUp = false; renderMoreRow();
+        }""")
         self.assertEqual(self.more_row(), {"row": False, "button": False, "note": ""},
                          "the row was in the flow at the bottom of a live pane")
 
@@ -357,11 +387,12 @@ class WebShellPaneSessionTests(unittest.TestCase):
         It is also the only way back, since the tick is stopped while a page is held."""
         self.page.evaluate("openTerminal('wE:p2'); loadMore(); window.__sent = []; followPane()")
         # Both reads are `recent`; what tells a held page from a live one is the window it asks for.
-        self.assertEqual(self.sent()[0]["lines"], 200)
-        self.assertEqual(self.page.evaluate("paneLines"), 200)
+        base = self.page.evaluate("PANE_LINES_BASE")
+        self.assertEqual(self.sent()[0]["lines"], base)
+        self.assertEqual(self.page.evaluate("paneLines"), base)
 
         self.page.evaluate("window.__sent = []; mirrorTick()")
-        self.assertEqual(self.sent()[0]["lines"], 200, "the tick did not resume")
+        self.assertEqual(self.sent()[0]["lines"], base, "the tick did not resume")
 
     def test_the_process_is_asked_for_once_per_terminal_and_never_for_an_agent(self):
         """One extra CLI call on the relay, which is one SSH round trip for a remote host."""

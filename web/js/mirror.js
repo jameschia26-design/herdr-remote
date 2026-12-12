@@ -203,7 +203,12 @@ function hideTerminal() {
 // 16.52px, .term-content 705px tall and 6610px of scrollHeight at 200 rows -- long lines wrap, so
 // 1000 pane rows render as ~2003 visual rows and 33051px. 200 is ~8 screens of history and 1000 is
 // ~47 of them.
-const PANE_LINES_BASE = 200, PANE_LINES_MAX = 1000;
+// BASE doubled from 200 to 400 on request: a phone shows ~40 rows at a time, so 400 rows is ten
+// screens of history to scroll back through before anything has to be asked for. Measured on this
+// host at 07:4x: pane w6:p99 — an agent pane whose `scroll.max_offset_from_bottom` is 0 — answers
+// `pane read --lines 400 --source recent` with 399 rows, 398 of them non-blank. 200 was half of
+// what was sitting there for free.
+const PANE_LINES_BASE = 400, PANE_LINES_MAX = 1000;
 let paneLines = PANE_LINES_BASE;
 
 // How deep a scrollback read on the open pane could ever go (relay: `scrollback`, from herdr's
@@ -221,9 +226,26 @@ function paneScrollback() {
   const a = paneById(activePane);
   return a ? a.scrollback : undefined;
 }
+// Rows in the last read, and whether a bigger one proved there is nothing behind them.
+let paneRows = 0, paneExhausted = false;
+function noteReadRows(rows) {
+  // A "load older" that comes back with no more rows than the live window is the only honest dead
+  // end: that is what herdr's clamp looks like from here. Measured against the window as well as
+  // the previous read, so a tick the reader never saw cannot leave the flag stuck either way.
+  if (paneLines > PANE_LINES_BASE) {
+    paneExhausted = rows <= PANE_LINES_BASE || rows <= paneRows;
+  } else {
+    paneExhausted = false;
+  }
+  paneRows = rows;
+}
+// `scroll.max_offset_from_bottom` is NOT a depth signal, and gating on it hid the way back through
+// a pane's history: every pane on this host reports 0, and one of them still answered a 400-line
+// read with 399 rows (07:4x). The mirror's own comment above already recorded that the number is
+// not even stable for one pane. So the button follows what a read could return, and only a read
+// that returned nothing new declares the dead end.
 function canLoadMore() {
-  if (paneScrollback() === 0) return false;
-  return paneLines < PANE_LINES_MAX;
+  return !!activePane && paneLines < PANE_LINES_MAX && !paneExhausted;
 }
 // Following the live screen, as opposed to holding a page of scrollback the reader asked for.
 // Only this mode auto-refreshes -- see mirrorTick.
@@ -262,6 +284,7 @@ function refreshPane() {
 function followPane() {
   paneFollowing = true;
   paneLines = PANE_LINES_BASE;
+  paneExhausted = false;
   refreshPane();
   renderMoreRow();
 }
@@ -294,13 +317,14 @@ function loadMore() {
 // history -- while the button is shown wherever a bigger read is still possible. It is a BUTTON
 // and never a tick: a 1000-row read on an alt-screen agent pane is the relay's expensive path.
 const MORE_EXHAUSTED = 'Nothing older is kept.';
-const MORE_NO_RING = 'This pane keeps no scrollback.';
 function renderMoreRow() {
   const row = document.getElementById('termMore');
   if (!row) return;
   const more = !!activePane && canLoadMore();
-  const note = !more && activePane && userScrolledUp
-    ? (paneScrollback() === 0 ? MORE_NO_RING : MORE_EXHAUSTED) : '';
+  // Only a read that came back empty may say the history ends here. The old second message -- "this
+  // pane keeps no scrollback", taken from a ring field that reads 0 on panes holding hundreds of
+  // rows -- told the reader a lie and then hid the button that would have proved it.
+  const note = !more && activePane && userScrolledUp && paneExhausted ? MORE_EXHAUSTED : '';
   document.getElementById('termMoreBtn').style.display = more ? '' : 'none';
   document.getElementById('termMoreNote').textContent = note;
   row.style.display = (more || note) ? '' : 'none';
@@ -884,7 +908,7 @@ function sendText() {
     // One message rather than send_text + Enter: the relay runs both halves and audits it as
     // respond_shell, which is the line that says a command was run rather than text typed.
     ws.send(JSON.stringify({type:'respond',pane_id:activePane,text}));
-    i.value=''; autosizeComposer();
+    i.value=''; collapseComposer();
     setTimeout(refreshPane,400);
     return;
   }
@@ -894,7 +918,7 @@ function sendText() {
     ws.send(JSON.stringify({type:'send_text',pane_id:activePane,text}));
     ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:['Enter']}));
   }
-  i.value=''; autosizeComposer(); setTimeout(refreshPane,500);
+  i.value=''; collapseComposer(); setTimeout(refreshPane,500);
 }
 // A one-line notice above the input for text that did not reach the pane. Cleared by typing,
 // by the next send, and by switching panes.

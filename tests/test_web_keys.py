@@ -583,6 +583,10 @@ class WebComposerExpansionTests(unittest.TestCase):
           // against the pre-textarea tree has no collapseComposer, and its failures should come
           // from the assertions rather than from setUp blowing up.
           i.style.height = '';
+          // Every test here starts at rest: a caret left in the box by the previous one keeps the
+          // full-width composing line, and the resting geometry below would then measure a lie.
+          i.blur();
+          document.querySelector('.term-input').classList.remove('composing');
         }""")
 
     def measure(self):
@@ -593,7 +597,9 @@ class WebComposerExpansionTests(unittest.TestCase):
           const buttons = [...document.querySelectorAll('.term-input > button')]
                             .filter(b => b.offsetParent);
           return {row: Math.round(row.height), box: Math.round(box.height),
+                  rowWidth: Math.round(row.width), boxWidth: Math.round(box.width),
                   boxBottom: Math.round(box.bottom),
+                  buttonTops: buttons.map(b => Math.round(b.getBoundingClientRect().top)),
                   vh: window.innerHeight,
                   value: i.value,
                   scrollWidth: i.scrollWidth, clientWidth: i.clientWidth,
@@ -657,17 +663,24 @@ class WebComposerExpansionTests(unittest.TestCase):
         self.assertGreater(got["scrollHeight"], got["clientHeight"],
                            "past the cap the box has to scroll, not clip")
 
-    def test_the_dock_buttons_do_not_stretch_with_the_box(self):
-        """A flex row stretches its children to the tallest, so growing the composer would have
-        dragged /, attach, the two docks and Send into 300px-tall columns."""
+    def test_the_box_takes_the_whole_row_above_the_buttons(self):
+        """Sharing the line with five controls left the box 159px of a 390px phone -- about a fifth
+        of a sentence per line, which is what the second complaint was about. While a caret is in
+        it the box gets its own full-width line ABOVE them, and the buttons keep their own row
+        below rather than being pushed off it."""
         rest = self.measure()
-        self.type("long word " * 300)
+        self.assertLessEqual(abs(rest["boxBottom"] - max(rest["buttonBottoms"])), 2,
+                             "at rest the box and the buttons share one line")
+        self.type("long word " * 6)
         grown = self.measure()
+        self.assertGreaterEqual(grown["boxWidth"], grown["rowWidth"] - 22,
+                                f"the box is {grown['boxWidth']}px in a {grown['rowWidth']}px row")
+        self.assertLessEqual(grown["boxBottom"], min(grown["buttonTops"]),
+                             "the box must sit above the buttons, not between them")
         self.assertLessEqual(max(grown["buttonHeights"]) - min(grown["buttonHeights"]), 2,
                              f"the buttons disagree about their height: {grown['buttonHeights']}")
-        self.assertEqual(grown["buttonHeights"], rest["buttonHeights"])
-        self.assertEqual(grown["buttonBottoms"], rest["buttonBottoms"],
-                         "the buttons moved with the box instead of staying on the bottom row")
+        self.assertLessEqual(grown["box"], round(grown["vh"] * 0.42),
+                             f"the box took {grown['box']}px of a {grown['vh']}px viewport")
 
     def test_closing_the_box_puts_the_strip_back(self):
         self.type("long word " * 60)

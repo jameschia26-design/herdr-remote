@@ -166,12 +166,17 @@ function respond(t, promptId){
 // border, which scrollHeight does not count; without it the last line keeps a scrollbar.
 function autosizeComposer(){
   const i=document.getElementById('termInput');
+  i.closest('.term-input').classList.add('composing');
   i.style.height='auto';
   i.style.height=(i.scrollHeight+i.offsetHeight-i.clientHeight)+'px';
 }
 // Closing the box puts the strip back, so text left in it does not hold the output off the screen
 // while nothing is being typed.
-function collapseComposer(){document.getElementById('termInput').style.height='';}
+function collapseComposer(){
+  const i=document.getElementById('termInput');
+  i.style.height='';
+  i.closest('.term-input').classList.remove('composing');
+}
 let imeComposing = false, imeEndedAt = 0;
 {
   const ti = document.getElementById('termInput');
@@ -179,7 +184,14 @@ let imeComposing = false, imeEndedAt = 0;
   ti.addEventListener('compositionend',()=>{imeComposing=false;imeEndedAt=Date.now();});
   ti.addEventListener('input',()=>{if(!document.getElementById('sendError').hidden)hideSendError();autosizeComposer();});
   ti.addEventListener('focus',autosizeComposer);
-  ti.addEventListener('blur',collapseComposer);
+  ti.addEventListener('blur',e=>{
+    // A tap on /, attach, a dock or Send is a blur first. Collapsing on that would move the button
+    // out from under the finger between touch-down and click, so only a blur that leaves the row
+    // entirely puts the strip back.
+    const row=ti.closest('.term-input');
+    if(e.relatedTarget&&row.contains(e.relatedTarget))return;
+    collapseComposer();
+  });
   ti.addEventListener('keydown',e=>{
     if(e.key!=='Enter')return;
     // Enter belongs to the IME while composing - intercepting it drops the preedit

@@ -138,7 +138,9 @@ function handleMessage(msg) {
           `${shell.label||shell.project||shell.pane_id} · ${msg.process.name}`;
       }
     }
-    // The row's own inputs -- the window, the ring, the held page -- arrive with this read.
+    // The row's own inputs -- the window, the rows this read actually carried, the held page --
+    // arrive with this read, so the dead end is judged on evidence rather than on the ring field.
+    noteReadRows(typeof msg.content === 'string' ? msg.content.split('\n').length : 0);
     renderMoreRow();
     const el = document.getElementById('termContent');
     // A read that was already in flight when the drag started, or a manual refresh: the tick's own

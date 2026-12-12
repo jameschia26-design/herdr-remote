@@ -614,7 +614,7 @@ class WebMirrorScrollAxisTests(unittest.TestCase, _Selecting):
           handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: body});
           document.getElementById('termContent').scrollTop = 0;
           mirrorScrollTop = 0;
-          paneLines = 200;
+          paneLines = PANE_LINES_BASE;
           window.__sent = [];
         }""", [SNAPSHOT, self.BODY])
 
@@ -639,7 +639,8 @@ class WebMirrorScrollAxisTests(unittest.TestCase, _Selecting):
         for left in (100, 260, 700):
             self.scroll(scrollLeft=left)
         self.assertEqual(self.reads(), [])
-        self.assertEqual(self.page.evaluate("paneLines"), 200)
+        self.assertEqual(self.page.evaluate("paneLines"),
+                         self.page.evaluate("PANE_LINES_BASE"))
 
     def test_a_mirror_shorter_than_its_box_never_loads_more(self):
         """The other half of it: with nothing to scroll down to, scrollTop is 0 forever, so EVERY

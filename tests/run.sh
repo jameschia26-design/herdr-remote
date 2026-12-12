@@ -26,8 +26,8 @@ echo "1. relay syntax"
 "$PYTHON" -c "import ast, pathlib, sys
 for p in sys.argv[1:]:
     ast.parse(pathlib.Path(p).read_text(encoding='utf-8'))
-" "$DIR/relay/herdr_relay.py" "$DIR/relay/hc_backend.py" 2>/dev/null
-assert_eq "$?" "0" "herdr_relay.py + hc_backend.py parse"
+" "$DIR/relay/herdr_relay.py" "$DIR/relay/hc_backend.py" "$DIR/relay/connect_qr.py" 2>/dev/null
+assert_eq "$?" "0" "herdr_relay.py + hc_backend.py + connect_qr.py parse"
 
 echo "1b. relay behavior"
 uv run --with 'python-telegram-bot>=21.0' --with 'websockets>=14.0' --with 'cryptography>=43' \

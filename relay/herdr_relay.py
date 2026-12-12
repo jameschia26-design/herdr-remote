@@ -4,7 +4,7 @@
 # dependencies = ["websockets>=14.0", "zeroconf>=0.80.0", "pywebpush>=2.0.0", "py-vapid>=1.9.0"]
 # ///
 """herdr-remote relay — polls herdr, accepts push events (HTTP POST + WebSocket + UDP), broadcasts to clients."""
-import asyncio, base64, binascii, hashlib, hmac, json, logging, os, re, secrets, shlex, shutil, signal, socket, subprocess, tempfile, threading, time
+import asyncio, base64, binascii, hashlib, hmac, json, logging, os, re, secrets, shlex, shutil, signal, socket, ssl, subprocess, tempfile, threading, time
 
 try:
     from websockets.asyncio.server import serve
@@ -151,6 +151,16 @@ QUESTION_PROBE_SKIP_STATUSES = frozenset({"working", "blocked"})
 AUTH_TOKEN = os.environ.get("HERDR_RELAY_TOKEN", "")  # Optional: shared secret for relay auth
 TRUSTED_ORIGINS = [o.strip().lower() for o in os.environ.get("HERDR_TRUSTED_ORIGINS", "").split(",") if o.strip()]
 
+# TLS listener for the tailnet, filled in by relay/tailnet.sh (or .ps1) from `tailscale cert`.
+# A certificate on the ts.net name is what turns `ws://` into a secure context: without one a
+# browser refuses the service worker and the Push API, so the phone app installs nothing and
+# never notifies. The plaintext listener stays where it was -- loopback clients (TUI, Telegram
+# bot, local `Herdi.app` in relay mode) keep working over ws:// and are never exposed.
+TLS_CERT = os.environ.get("HERDR_TLS_CERT", "").strip()
+TLS_KEY = os.environ.get("HERDR_TLS_KEY", "").strip()
+TLS_HOST = os.environ.get("HERDR_TLS_HOST", "").strip()
+TLS_PORT = int(os.environ.get("HERDR_TLS_PORT", "") or 0)
+
 # Session selection per source. Key is None for local, else the "user@host"
 # string from HERDR_REMOTES. Value is a session name, or None to follow
 # herdr's own default session.
@@ -250,6 +260,24 @@ UPLOAD_STORE_SLOTS = int(os.environ.get("HERDR_UPLOAD_STORE_SLOTS", "") or 2)
 
 if RELAY_HOST not in {"127.0.0.1", "localhost", "::1"} and not AUTH_TOKEN:
     raise SystemExit("HERDR_RELAY_TOKEN is required when HERDR_RELAY_HOST binds beyond loopback")
+if (TLS_CERT or TLS_KEY) and not AUTH_TOKEN:
+    # The TLS listener is reachable by every device on the tailnet, so it is never tokenless.
+    raise SystemExit("HERDR_RELAY_TOKEN is required when HERDR_TLS_CERT/KEY are set")
+
+
+def tls_context():
+    """Server context for the tailnet listener, or None when no certificate is configured."""
+    if not TLS_CERT and not TLS_KEY:
+        return None
+    if not (TLS_CERT and TLS_KEY):
+        raise SystemExit("Set both HERDR_TLS_CERT and HERDR_TLS_KEY, or neither.")
+    for path in (TLS_CERT, TLS_KEY):
+        if not os.path.isfile(path):
+            raise SystemExit(f"Certificate file not readable: {path}")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(TLS_CERT, TLS_KEY)
+    return context
+
 
 # Remote hosts: comma-separated SSH targets
 REMOTES = [r.strip() for r in os.environ.get("HERDR_REMOTES", "").split(",") if r.strip()]
@@ -333,6 +361,12 @@ _session_list_cache = {}  # source -> (monotonic_timestamp, sessions_list)
 # both come back from list_panes_from_host as ([], []), and the upload sweep must tell them apart:
 # reading "no panes" off a failed SSH call would delete every folder recorded for that host.
 pane_list_ok = {}
+# host label -> monotonic time before which the poll skips this host. A wedged or sleeping machine
+# costs three ssh calls per cycle, each with a 5s ConnectTimeout, so one asleep laptop turned the
+# whole poll into a 15s crawl -- for every machine's panes, not just its own. Backing off the
+# failing host keeps the rest responsive and still retries often enough that it reappears by itself.
+HOST_RETRY_SECONDS = 10
+host_retry_at = {}
 # host label -> (herdr session, {pane_id: ref_key or None}) for every pane in that host's last good
 # `pane list`. The upload sweep's live set, and the ref store_upload names a folder from. Per host
 # because a pane id is only unique within one herdr: `w1:p1` exists on every host, and the bare-id
@@ -964,13 +998,44 @@ def _remote_lock(remote):
         return remote_lock
 
 
+# remote -> is that host's login shell POSIX. Filled by one `uname -s` per host, then reused.
+_remote_posix = {}
+
+
+def _remote_env_prefix(remote, session):
+    """`NAME=value ` for a POSIX remote, `set "NAME=value" && ` for a cmd.exe one.
+
+    A remote session switch prefixes the command with an environment assignment. That is POSIX
+    syntax, and cmd.exe answers it with "'HERDR_SESSION' is not recognized as an internal or
+    external command" -- one tap of the session picker for a Windows host therefore took that host
+    out of the dashboard until the stored choice was cleared. One probe per host, cached, because
+    the answer does not change for the life of the connection.
+    """
+    if remote not in _remote_posix:
+        with _remote_lock(remote):
+            try:
+                proc = subprocess.run(
+                    ["ssh", *SSH_BASE_ARGS, remote, "uname -s"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                )
+                first = (proc.stdout or "").strip().splitlines()[:1]
+                _remote_posix[remote] = bool(first) and first[0].lower().startswith(
+                    ("linux", "darwin", "freebsd", "openbsd", "netbsd")
+                )
+            except Exception:
+                _remote_posix[remote] = False
+    if _remote_posix[remote]:
+        return f"HERDR_SESSION={shlex.quote(session)} "
+    return f'set "HERDR_SESSION={session}" && '
+
+
 def _invoke_classic_herdr(*args, remote=None):
     session = active_session_for(remote)
     if remote:
         cmd = ["ssh", *SSH_BASE_ARGS, remote]
         if session:
-            # An env= would not survive ssh; the remote shell applies this.
-            cmd.append(f"HERDR_SESSION={shlex.quote(session)}")
+            # An env= would not survive ssh; the remote shell applies this, in its own syntax.
+            cmd.append(_remote_env_prefix(remote, session).rstrip())
         cmd += [REMOTE_HERDR, *(shlex.quote(str(arg)) for arg in args)]
         try:
             with _remote_lock(remote):
@@ -1411,7 +1476,7 @@ def shell_pane_record(pane, host_label, remote, order=0):
         # null, so clients fall back to project/pane_id and `rename_agent` is the way to fix that.
         "label": pane.get("label") or "",
         "cwd": pane.get("cwd", ""),
-        "project": os.path.basename(pane.get("cwd", "")),
+        "project": project_name(pane.get("cwd", "")),
         "host": host_label,
         "remote": remote,
         "workspace_id": grouping_id("workspace_id", pane.get("workspace_id", "")),
@@ -1425,6 +1490,17 @@ def shell_pane_record(pane, host_label, remote, order=0):
         "viewport_rows": scroll.get("viewport_rows", 0),
         "order": order,
     }
+
+
+def project_name(cwd):
+    r"""Last segment of a pane's cwd, whichever separator that pane's own OS uses.
+
+    A remote pane reports `C:\Users\AS\projects\quire` while this relay may be running on Linux,
+    where os.path.basename finds no separator and hands back the whole string -- so the agent list
+    labelled every Windows pane with its full path. Splitting on both separators is what keeps the
+    label a folder name.
+    """
+    return re.split(r"[\\/]", (cwd or "").rstrip("\\/"))[-1]
 
 
 def list_panes_from_host(remote=None):
@@ -1442,8 +1518,14 @@ def list_panes_from_host(remote=None):
     interleaving away, so each record keeps its index in the list it came from. Per host, since a
     client only ever compares panes within one tab of one machine.
     """
+    if remote and time.monotonic() < host_retry_at.get(remote, 0):
+        return [], []
     session_at_read = active_session_for(remote)
-    raw = run_herdr("pane", "list", remote=remote)
+    # run_herdr_result, not run_herdr: on failure this path needs the child's stderr. Without it a
+    # remote host that stopped answering said only "no panes", from a relay that had the real error
+    # in hand and dropped it.
+    proc = run_herdr_result("pane", "list", remote=remote)
+    raw = (proc.stdout or "").strip()
     host_label = remote or "local"
     try:
         data = json.loads(raw)
@@ -1455,9 +1537,17 @@ def list_panes_from_host(remote=None):
     result = data.get("result") if isinstance(data, dict) and "error" not in data else None
     panes = result.get("panes") if isinstance(result, dict) else None
     if not isinstance(panes, list):
+        # Logged once per failure streak, not once per poll: a host that is down for an hour would
+        # otherwise write this every ten seconds, and the transition is the information.
+        if remote and pane_list_ok.get(host_label) is not False:
+            detail = (proc.stderr or raw or "").strip().replace("\n", " ")
+            log.warning("pane list failed on %s: %s", remote, detail[:300] or f"exit {proc.returncode}")
         pane_list_ok[host_label] = False
+        if remote:
+            host_retry_at[remote] = time.monotonic() + HOST_RETRY_SECONDS
         return [], []
     pane_list_ok[host_label] = True
+    host_retry_at.pop(remote, None)
     refs = {}
     workspace_labels = get_workspace_labels(remote=remote) if panes else {}
     agent_names = get_agent_names(remote=remote) if panes else {}
@@ -1501,7 +1591,7 @@ def list_panes_from_host(remote=None):
             "workspace_label": workspace_labels.get(p.get("workspace_id", ""), ""),
             "status": p.get("agent_status", "unknown"),
             "cwd": p.get("cwd", ""),
-            "project": os.path.basename(p.get("cwd", "")),
+            "project": project_name(p.get("cwd", "")),
             "host": host_label,
             "remote": remote,
             "workspace_id": grouping_id("workspace_id", p.get("workspace_id", "")),
@@ -2992,7 +3082,7 @@ async def send_current_snapshot(ws):
     spaces = await asyncio.to_thread(refresh_spaces, force=True)
     await ws.send(json.dumps(
         {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
-         **upload_advert()}))
+         "hosts": host_health(), **upload_advert()}))
     for agent in agents:
         if agent["status"] != "blocked":
             continue
@@ -3125,6 +3215,19 @@ def probe_idle_questions(agents):
     return found
 
 
+def host_health():
+    """Which sources answered their last `pane list`.
+
+    Sent with every snapshot so a client can say a host is missing instead of drawing nothing: an
+    unreachable machine and a machine with no agents both arrive as an empty list, and the reader
+    was the one left guessing which it was.
+    """
+    return [
+        {"host": label, "ok": pane_list_ok.get(label) is True}
+        for label in ["local"] + REMOTES
+    ]
+
+
 async def _poll_once():
         global _upload_expired_at, _upload_spool_cleared
         gen = POLL_GENERATION
@@ -3144,7 +3247,7 @@ async def _poll_once():
         spaces = await asyncio.to_thread(refresh_spaces)
         await broadcast(
             {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
-             **upload_advert()})
+             "hosts": host_health(), **upload_advert()})
         if gen != POLL_GENERATION:
             return          # a switch landed; this snapshot is stale
         for a in agents:
@@ -3369,8 +3472,13 @@ def web_asset(request_path):
     return resolved, content_type, cache_control
 
 
-async def process_request(connection, request):
-    """Handle HTTP POST on the same port as WebSocket."""
+async def process_request(connection, request, tls=False):
+    """Handle HTTP POST on the same port as WebSocket.
+
+    `tls` says which listener this arrived on. The connection object carries no transport, so
+    the scheme cannot be recovered from it -- each listener binds its own value through
+    requesting_over() below.
+    """
     from websockets.http11 import Response
     from websockets.datastructures import Headers
 
@@ -3491,7 +3599,7 @@ async def process_request(connection, request):
             if AUTH_TOKEN:
                 # Getting here means this request already authenticated, so plant the token for
                 # the tokenless loads that follow -- the PWA launch, and any bare bookmark.
-                cookie_secure = "; Secure" if forwarded_proto == "https" else ""
+                cookie_secure = "; Secure" if tls or forwarded_proto == "https" else ""
                 fields.append(("Set-Cookie",
                                f"herdr_token={AUTH_TOKEN}; Path=/; Max-Age=31536000;"
                                f" HttpOnly; SameSite=Lax{cookie_secure}"))
@@ -3803,6 +3911,15 @@ async def cancel_upload(slot, msg):
     upload = slot["upload"]
     if upload is not None and upload["id"] == msg.get("upload_id"):
         await drop_upload(slot)
+
+
+def requesting_over(is_tls):
+    """process_request bound to the scheme of the listener that will call it."""
+
+    async def bound(connection, request):
+        return await process_request(connection, request, tls=is_tls)
+
+    return bound
 
 
 async def handle_client(ws):
@@ -4457,7 +4574,8 @@ def start_mdns():
 
 async def main():
     loop = asyncio.get_running_loop()
-    zc = info = udp_transport = server = None
+    zc = info = udp_transport = None
+    servers = []
     tasks = []
     loop_signal_handlers = []
     fallback_signal_handlers = {}
@@ -4486,10 +4604,23 @@ async def main():
         # ping_timeout defaults to 20s, which a phone cannot meet: Android dozes the radio in a
         # backgrounded tab and the pong lands late, so the server hangs up on a client that is
         # fine. Keep pinging (it holds the proxy path open) but give the pong room.
-        server = await serve(handle_client, RELAY_HOST, WS_PORT, process_request=process_request,
-                             ping_interval=20, ping_timeout=90)
-        hosts = ["local"] + REMOTES
-        log.info("herdr-remote relay on %s:%d (WebSocket + HTTP POST)", RELAY_HOST, WS_PORT)
+        tls_ctx = tls_context()
+        tailnet_addr = (TLS_HOST or RELAY_HOST, TLS_PORT or WS_PORT)
+        loopback_addr = (RELAY_HOST, WS_PORT)
+        if tls_ctx is not None:
+            servers.append(await serve(
+                handle_client, tailnet_addr[0], tailnet_addr[1],
+                process_request=requesting_over(True), ping_interval=20, ping_timeout=90,
+                ssl=tls_ctx))
+            log.info("herdr-remote relay on https://%s:%d (WebSocket + HTTP POST)", *tailnet_addr)
+        # Started second, and skipped when it would want the same address: a TLS-only relay is a
+        # valid configuration (a tailnet phone is the only client), and binding twice on one
+        # address would fail after the first listener is already serving.
+        if tls_ctx is None or tailnet_addr != loopback_addr:
+            servers.append(await serve(
+                handle_client, loopback_addr[0], loopback_addr[1],
+                process_request=requesting_over(False), ping_interval=20, ping_timeout=90))
+            log.info("herdr-remote relay on %s:%d (WebSocket + HTTP POST)", *loopback_addr)
         if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY and VAPID_SUBJECT_IS_DEFAULT:
             log.warning(
                 "HERDR_VAPID_SUBJECT is unset. Apple Web Push rejects the default %r with "
@@ -4497,7 +4628,7 @@ async def main():
                 "receive a notification. Set it to a real mailto: address or https: URL.",
                 VAPID_SUBJECT,
             )
-        log.info("Polling: %s", ", ".join(hosts))
+        log.info("Polling: %s", ", ".join(["local"] + REMOTES))
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, request_stop)
@@ -4511,9 +4642,10 @@ async def main():
             loop.remove_signal_handler(sig)
         for sig, handler in fallback_signal_handlers.items():
             signal.signal(sig, handler)
-        if server is not None:
-            server.close()
-            await server.wait_closed()
+        for open_server in servers:
+            open_server.close()
+        for open_server in servers:
+            await open_server.wait_closed()
         if udp_transport is not None:
             udp_transport.close()
         for task in tasks:

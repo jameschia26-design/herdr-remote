@@ -52,6 +52,23 @@ cd herdr-remote/relay && ./start.sh
 
 For a fixed address on your own domain, with a login page in front of the relay, see [REMOTE_ACCESS.md](REMOTE_ACCESS.md).
 
+### Tailnet (no tunnel, no public URL)
+
+If both machines are on your tailnet, skip `cloudflared` entirely. The relay keeps a plaintext
+listener on loopback for local clients and adds an HTTPS listener on the Tailscale IP, using this
+machine's own `ts.net` certificate -- which is what makes the phone app installable and lets it
+notify with the tab closed.
+
+```bash
+./relay/tailnet.sh                      # Linux/macOS
+.\relay\tailnet.ps1                     # Windows
+HERDR_REMOTES=pc25 ./relay/tailnet.sh   # also watch a second machine over SSH
+```
+
+One relay watches several machines: local panes through `herdr`, remote ones over SSH. See
+[docs/TAILNET.md](docs/TAILNET.md) for the tailnet prerequisites, the second-machine setup, and
+what is exposed to whom.
+
 ### Windows
 
 With Git, [uv](https://docs.astral.sh/uv/), and `herdr` installed:

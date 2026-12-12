@@ -222,6 +222,62 @@ class RelayPaneStateTests(unittest.TestCase):
             self.assertEqual(cached, {"pane_id": "active-pane", "remote": None})
 
 
+class RelayProjectNameTests(unittest.TestCase):
+    """A remote pane's folder name, read from whichever OS the pane is on.
+
+    Found live on a two-host tailnet: the relay ran on Linux while the other host reported
+    `C:\\Users\\AS\\projects\\quire`, so POSIX basename found no separator, returned the whole
+    string, and every Windows pane was labelled with its full path in the agent list.
+    """
+
+    def test_each_separator_yields_the_folder_name(self):
+        with loaded_relay() as relay:
+            self.assertEqual(relay.project_name("/home/james/projects/quire"), "quire")
+            self.assertEqual(relay.project_name("C:\\Users\\AS\\projects\\quire"), "quire")
+            self.assertEqual(relay.project_name("/home/james/projects/quire/"), "quire")
+            self.assertEqual(relay.project_name("C:\\Users\\AS\\projects\\quire\\"), "quire")
+            self.assertEqual(relay.project_name(""), "")
+
+
+class RelayHostHealthTests(unittest.TestCase):
+    """A missing host must be reportable, and a dead one must not stall the poll.
+
+    Both were found on a two-host tailnet: the remote machine's sshd wedged, its panes silently
+    disappeared from the list with nothing said, and every cycle paid three 5s SSH timeouts.
+    """
+
+    def test_health_names_every_configured_host(self):
+        with loaded_relay() as relay:
+            relay.REMOTES = ["pc25"]
+            relay.pane_list_ok.update({"local": True, "pc25": False})
+            self.assertEqual(
+                relay.host_health(),
+                [{"host": "local", "ok": True}, {"host": "pc25", "ok": False}],
+            )
+
+    def test_a_host_that_never_answered_reports_down(self):
+        with loaded_relay() as relay:
+            relay.REMOTES = ["pc25"]
+            relay.pane_list_ok.clear()
+            self.assertEqual([h["ok"] for h in relay.host_health()], [False, False])
+
+    def test_a_failed_host_backs_off_before_the_next_ssh(self):
+        with loaded_relay() as relay:
+            relay.host_retry_at["pc25"] = time.monotonic() + 60
+            with mock.patch.object(relay, "run_herdr") as run:
+                agents, shells = relay.list_panes_from_host(remote="pc25")
+            run.assert_not_called()
+            self.assertEqual((agents, shells), ([], []))
+
+    def test_a_successful_read_clears_the_backoff(self):
+        with loaded_relay() as relay:
+            relay.host_retry_at["pc25"] = 0
+            payload = json.dumps({"result": {"panes": []}})
+            with mock.patch.object(relay, "run_herdr", return_value=payload):
+                relay.list_panes_from_host(remote="pc25")
+            self.assertNotIn("pc25", relay.host_retry_at)
+
+
 class _Clock:
     """A hand-cranked wall clock. The ledger's whole meaning is `active_at > seen_at`, so a test of
     it that races the real clock would be a test of the clock's resolution."""

@@ -136,6 +136,45 @@ def entry(**overrides):
     return {**base, **overrides}
 
 
+class RemotePowershellScriptTests(unittest.TestCase):
+    """The same two scripts for a host whose `ssh host <command>` lands in cmd.exe.
+
+    Live evidence: on james-pchome every photo attach failed with "'sh' is not recognized as an
+    internal or external command", because the POSIX write is handed to sh -c and cmd.exe has none.
+    These spell the work for PowerShell instead, off the same validated folder and name.
+    """
+
+    FOLDER = "s-0123456789abcdef"
+
+    def test_the_write_takes_the_file_off_stdin_and_prints_where_it_landed(self):
+        script = uploads.remote_write_powershell(self.FOLDER, "a3f9c0de-shot.png")
+        self.assertIn("OpenStandardInput", script)
+        self.assertIn(self.FOLDER, script)
+        self.assertIn("a3f9c0de-shot.png", script)
+        # The bytes never become script: nothing here reads them, and the last thing said is the
+        # path the agent is told to open.
+        self.assertTrue(script.endswith("$f"))
+        self.assertIn("USERPROFILE", script)
+
+    def test_the_root_is_the_same_folder_the_posix_script_writes_to(self):
+        # $HOME in Git Bash is the profile folder, so one pane finds its uploads under either shell.
+        self.assertIn(".cache\\herdr-remote\\uploads", uploads.REMOTE_ROOT_PS)
+        self.assertIn(".cache/herdr-remote/uploads", uploads.REMOTE_ROOT)
+
+    def test_an_unsafe_folder_or_name_is_refused_as_script(self):
+        for folder, name in (("../x", "a.png"), (self.FOLDER, "a b;rm.png"),
+                             (self.FOLDER + "\n", "a.png"), (self.FOLDER, "a.png'")):
+            with self.subTest(folder=folder, name=name), self.assertRaises(ValueError):
+                uploads.remote_write_powershell(folder, name)
+
+    def test_the_sweep_deletes_the_same_folders(self):
+        script = uploads.remote_sweep_powershell([self.FOLDER, "p-fedcba9876543210"])
+        self.assertEqual(script.count("Remove-Item -Recurse -Force"), 2)
+        self.assertIn(self.FOLDER, script)
+        with self.assertRaises(ValueError):
+            uploads.remote_sweep_powershell([self.FOLDER, "../etc"])
+
+
 class EndedEntriesTests(unittest.TestCase):
     def test_a_live_ref_survives(self):
         self.assertEqual(uploads.ended_entries([entry()], "local", None, {"w1:p1": "id:abc"}), [])

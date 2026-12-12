@@ -1133,19 +1133,59 @@ def transcript_ssh(remote, script, ssh_args=()):
     return proc.returncode, proc.stdout
 
 
-def upload_ssh(remote, script, stdin_path, timeout=UPLOAD_SSH_TIMEOUT):
+# A host whose `ssh host <command>` runs cmd.exe answers the POSIX upload script with this: there
+# is no `sh` to hand it to. Seen live on james-pchome ("'sh' is not recognized as an internal or
+# external command"), where every photo attach failed and said only "upload failed".
+NO_POSIX_SHELL_HINTS = ("is not recognized as an internal or external command",
+                        "CommandNotFoundException")
+
+# What the first upload learned about a host's shell, so the doomed POSIX attempt is paid once.
+_upload_shell = {}
+
+
+def powershell_command(script):
+    """Hand PowerShell a script the way Windows ssh can carry it.
+
+    -EncodedCommand takes base64 UTF-16LE, so no shell parses it on the way in -- which is exactly
+    what breaks `sh -c` on a host whose ssh lands in cmd.exe.
+    """
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
+
+
+def _upload_run(remote, command, stdin_path, timeout):
+    with open(stdin_path, "rb") as source:
+        return subprocess.run(["ssh", *SSH_BASE_ARGS, remote, command], stdin=source,
+                              capture_output=True, timeout=timeout)
+
+
+def upload_ssh(remote, script, stdin_path, timeout=UPLOAD_SSH_TIMEOUT, windows=None):
     """Run an upload script on a remote host with a local file as its stdin. BLOCKING.
 
     Unlike transcript_ssh this does NOT take _remote_lock. ControlMaster carries this session
     beside the poll's on the one connection, and a 20 MiB transfer on a slow link held under the
     lock would stall that host's polls -- and every read a client asks for -- for as long as it
     runs. The script never calls herdr, so there is nothing for the lock to protect it from.
+
+    `windows` is the same work as PowerShell. It is tried when POSIX says the host has no shell,
+    and first for the rest of the process once that has happened -- the platform is a fact about
+    the host, not about the file. Without it the POSIX failure is reported as it always was.
     """
-    cmd = ["ssh", *SSH_BASE_ARGS, remote, "sh -c " + shlex.quote(script)]
-    with open(stdin_path, "rb") as source:
-        proc = subprocess.run(cmd, stdin=source, capture_output=True, timeout=timeout)
+    if _upload_shell.get(remote) != "powershell":
+        proc = _upload_run(remote, "sh -c " + shlex.quote(script), stdin_path, timeout)
+        if proc.returncode == 0:
+            _upload_shell[remote] = "posix"
+            return 0, proc.stdout
+        stderr = proc.stderr.decode("utf-8", "replace")
+        if windows is None or not any(hint in stderr for hint in NO_POSIX_SHELL_HINTS):
+            log.warning("upload ssh on %s exited %s: %s", remote, proc.returncode,
+                        stderr.strip()[:200])
+            return proc.returncode, proc.stdout
+        log.info("upload ssh on %s has no sh; using powershell from here on", remote)
+        _upload_shell[remote] = "powershell"
+    proc = _upload_run(remote, powershell_command(windows), stdin_path, timeout)
     if proc.returncode != 0:
-        log.warning("upload ssh on %s exited %s: %s", remote, proc.returncode,
+        log.warning("upload ssh (powershell) on %s exited %s: %s", remote, proc.returncode,
                     proc.stderr.decode("utf-8", "replace").strip()[:200])
     return proc.returncode, proc.stdout
 
@@ -1167,7 +1207,8 @@ def store_upload(spool_path, pane_id, name):
     folder = uploads.folder_for_key(pane_id, ref)
     name = uploads.stored_name(uploads.clean_name(name), secrets.token_hex(4))
     if remote:
-        code, out = upload_ssh(remote, uploads.remote_write_script(folder, name), spool_path)
+        code, out = upload_ssh(remote, uploads.remote_write_script(folder, name), spool_path,
+                               windows=uploads.remote_write_powershell(folder, name))
         lines = out.decode("utf-8", "replace").strip().splitlines()
         if code != 0 or not lines:
             raise OSError(f"upload to {remote} exited {code}")
@@ -1199,14 +1240,15 @@ def live_upload_refs(host):
     return dict(pane_refs_by_host.get(host, (None, {}))[1])
 
 
-def _remote_upload_script(remote, script):
+def _remote_upload_script(remote, script, windows=None):
     """Run a sweep script on a remote host. BLOCKING. True when it ran clean.
 
     Failures are logged rather than raised: the sweep runs inside the poll, and an unreachable host
     must cost its uploads a later retry, not the snapshot every client is waiting for.
     """
     try:
-        code, _ = upload_ssh(remote, script, os.devnull, timeout=UPLOAD_SWEEP_SSH_TIMEOUT)
+        code, _ = upload_ssh(remote, script, os.devnull, timeout=UPLOAD_SWEEP_SSH_TIMEOUT,
+                             windows=windows)
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("upload sweep on %s failed: %s", remote, exc)
         return False
@@ -1231,7 +1273,9 @@ def _sweep_host(host, session, live):
         return
     folders = sorted({entry["folder"] for entry in ended} - still_used)
     if folders and remote:
-        if not _remote_upload_script(remote, uploads.remote_delete_script(folders)):
+        windows = uploads.remote_sweep_powershell(folders)
+        if not _remote_upload_script(remote, uploads.remote_delete_script(folders),
+                                     windows=windows):
             return  # the entries stay, so the next forced or changed sweep tries again
     elif folders:
         uploads.delete_local_folders(UPLOAD_ROOT, folders)

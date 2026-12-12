@@ -3075,6 +3075,78 @@ class RelayUploadSweepTests(unittest.TestCase):
             self.assertIn("rm -rf", script)
             self.assertEqual(relay.upload_ledger, [])
 
+    def upload_shell_calls(self, relay, outcomes):
+        """`upload_ssh` with the ssh process replaced, so the shell choice is what is under test."""
+        calls = []
+
+        def fake_run(remote, command, stdin_path, timeout):
+            calls.append(command)
+            rc, out, err = outcomes[min(len(calls), len(outcomes)) - 1]
+            return subprocess.CompletedProcess(command, rc, stdout=out, stderr=err)
+
+        return calls, mock.patch.object(relay, "_upload_run", side_effect=fake_run)
+
+    def test_a_host_with_no_sh_is_written_to_with_powershell(self):
+        """Every photo attach to a Windows pane failed: `ssh host <command>` there lands in cmd.exe,
+        which answers the POSIX script with "not recognized" before it writes a byte."""
+        no_shell = (1, b"", b"'sh' is not recognized as an internal or external command,\r\n")
+        written = (0, b"C:\\Users\\James\\up\\shot.png\r\n", b"")
+        with self.relay_with_root() as relay:
+            relay._upload_shell.clear()
+            calls, patching = self.upload_shell_calls(relay, [no_shell, written])
+            with patching:
+                code, out = relay.upload_ssh("james-pchome", "mkdir -p x", os.devnull,
+                                             windows="$ErrorActionPreference='Stop'")
+                self.assertEqual((code, out), written[:2])
+                # The platform is a fact about the host, not the file: the next upload goes straight
+                # to PowerShell rather than paying for a doomed sh -c every time.
+                relay.upload_ssh("james-pchome", "mkdir -p x", os.devnull, windows="ps")
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(calls[0].startswith("sh -c "))
+            self.assertTrue(calls[1].startswith(
+                "powershell -NoProfile -NonInteractive -EncodedCommand "))
+            # What travels is the script itself, base64 UTF-16LE, so no shell quotes it on the way.
+            self.assertEqual(base64.b64decode(calls[1].rsplit(" ", 1)[1]).decode("utf-16-le"),
+                             "$ErrorActionPreference='Stop'")
+            self.assertTrue(calls[2].startswith("powershell"))
+
+    def test_a_failure_that_is_not_a_missing_shell_is_reported_as_before(self):
+        """Only cmd.exe's own "no such command" earns a second try: a real failure keeps its exit
+        code, so a full disk or a bad path is not retried as if the shell were the problem."""
+        broken = (2, b"", b"mkdir: cannot create directory '/x': No space left on device\n")
+        with self.relay_with_root() as relay:
+            relay._upload_shell.clear()
+            calls, patching = self.upload_shell_calls(relay, [broken])
+            with patching:
+                code, _ = relay.upload_ssh("user@box", "mkdir -p x", os.devnull, windows="ps")
+            self.assertEqual(code, 2)
+            self.assertEqual(len(calls), 1)
+
+    def test_a_host_with_a_shell_never_pays_for_a_powershell_attempt(self):
+        with self.relay_with_root() as relay:
+            relay._upload_shell.clear()
+            calls, patching = self.upload_shell_calls(relay, [(0, b"/home/j/u/shot.png\n", b"")])
+            with patching:
+                relay.upload_ssh("user@box", "mkdir -p x", os.devnull, windows="ps")
+                relay.upload_ssh("user@box", "mkdir -p x", os.devnull, windows="ps")
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(c.startswith("sh -c ") for c in calls))
+
+    def test_store_upload_offers_the_windows_form_of_the_write(self):
+        with self.relay_with_root() as relay:
+            relay.pane_remote_map[self.PANE] = "james-pchome"
+            relay.pane_refs_by_host["james-pchome"] = (None, {self.PANE: self.REF})
+            spool = os.path.join(relay.UPLOAD_ROOT, "spool.part")
+            Path(spool).write_bytes(b"x")
+            with mock.patch.object(relay, "upload_ssh",
+                                   return_value=(0, b"C:\\up\\shot.png")) as ssh:
+                path = relay.store_upload(spool, self.PANE, "shot.png")
+            self.assertEqual(path, "C:\\up\\shot.png")
+            windows = ssh.call_args.kwargs["windows"]
+            self.assertIn("OpenStandardInput", windows)
+            self.assertIn(relay.uploads.folder_for_key(self.PANE, self.REF), windows)
+            self.assertIn("shot.png", windows)
+
     def test_a_failed_remote_delete_keeps_the_entries_for_the_next_run(self):
         with self.relay_with_root() as relay:
             entry = self.seed(relay, host="user@box")

@@ -96,6 +96,51 @@ def remote_write_script(folder, name):
     )
 
 
+# The same root, spelled for PowerShell: $HOME in Git Bash is the profile folder on Windows, so a
+# pane whose agent runs under either shell finds its uploads in one place.
+# Spelled as an expression: a single-quoted PowerShell string does not expand $env.
+REMOTE_ROOT_PS = "Join-Path $env:USERPROFILE '.cache\\herdr-remote\\uploads'"
+
+
+def remote_write_powershell(folder, name):
+    """`remote_write_script` for a host whose `ssh host <command>` lands in cmd.exe.
+
+    cmd.exe has no `sh`, so the POSIX one-liner died before writing a byte ('sh' is not recognized
+    as an internal or external command) and every upload to a Windows pane failed. PowerShell takes
+    the bytes off stdin ([Console]::OpenStandardInput()), so nothing the file contains is ever
+    parsed as script, and the folder/name below went through FOLDER_RE and STORED_NAME_RE -- the
+    only characters that reach the script are ones a single-quoted PowerShell string cannot break.
+    """
+    if not FOLDER_RE.fullmatch(folder) or not STORED_NAME_RE.fullmatch(name):
+        raise ValueError("unsafe upload folder or name")
+    return (
+        "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';"
+        f"$root={REMOTE_ROOT_PS};"
+        f"$d=Join-Path $root '{folder}';"
+        "New-Item -ItemType Directory -Force -Path $d | Out-Null;"
+        f"$f=Join-Path $d '{name}';"
+        "$s=[IO.File]::Create($f);"
+        "[Console]::OpenStandardInput().CopyTo($s);"
+        "$s.Dispose();"
+        "$f"
+    )
+
+
+def remote_sweep_powershell(folders):
+    """`remote_sweep_script` for the same hosts: what was written here has to be deletable here."""
+    if not all(FOLDER_RE.fullmatch(folder) for folder in folders):
+        raise ValueError("unsafe upload folder")
+    return (
+        "$ProgressPreference='SilentlyContinue';"
+        f"$root={REMOTE_ROOT_PS};"
+        + "".join(
+            f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "
+            f"(Join-Path $root '{folder}');"
+            for folder in folders
+        )
+    )
+
+
 LEDGER_STRING_FIELDS = ("host", "pane_id", "folder", "path")
 LEDGER_OPTIONAL_STRING_FIELDS = ("remote", "session", "ref")
 

@@ -25,6 +25,16 @@
 // The newline between two lines is a text node BETWEEN the spans rather than inside one, so
 // `el.textContent` is byte-identical to the old flat render -- doSearch counts offsets in it.
 
+// A box-drawing rule row -- an editor box border, one glyph per terminal column -- is ONE terminal
+// row of the pty's width, and soft-wrapping it turns a single frame into one purple rule per
+// wrapped row. Only a line whose whole visible text is glyphs and spaces is a rule: prose that
+// merely contains a `│` or a `─` still has to wrap, which is what makes a wide pane readable on a
+// phone. ANSI styling is ignored on purpose -- the classification is about the row, not its colour.
+function mirrorLineClass(line) {
+  return /^ *[\u2500-\u257F][\u2500-\u257F ]*$/.test(line.textContent)
+    ? 'term-line term-rule' : 'term-line';
+}
+
 function mirrorLineNodes(content) {
   const lines = [];
   let line = document.createElement('span');
@@ -50,6 +60,7 @@ function mirrorLineNodes(content) {
     }
   }
   lines.push(line);
+  for (const node of lines) node.className = mirrorLineClass(node);
   return lines;
 }
 
@@ -68,6 +79,10 @@ function mirrorTextNode(node) {
 // One line against what it should say. Returns whether the DOM moved.
 function mirrorPatchLine(line, want) {
   const have = [...line.childNodes], next = [...want.childNodes];
+  // A patch can turn a rule row into prose (the editor closed) or prose into a rule (it opened), and
+  // the node is reused when the text only grew -- so the class is synced from the wanted line every
+  // time. An attribute write moves no range, so this is safe with a caret or a selection inside.
+  if (line.className !== want.className) line.className = want.className;
   let i = 0, changed = false;
   for (; i < have.length && i < next.length; i++) {
     const a = have[i], b = next[i];

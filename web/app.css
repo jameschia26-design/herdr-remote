@@ -416,6 +416,11 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
    overflows on a 390px screen. The terminal is a read-only mirror, so nothing depends on a column
    staying at a fixed x. */
 .term-content .term-line { display: inline-block; max-width: 100%; }
+/* A TUI rule row is one terminal row -- an editor's top or bottom border -- of exactly the pty's
+   column count. Wrapping is right for prose and wrong for a rule: at 390px a single border row soft-
+   wraps three high, so one editor frame reads as six stacked rules. `pre` keeps it on one line and
+   the max-width above clips the overflow instead of the row growing a page taller. */
+.term-content .term-line.term-rule { white-space: pre; overflow: hidden; }
 /* ^ Its own box, capped at the pane width. Without the cap, 35 lines of a live pane measured 951px
    inside a 390px phone and `overflow-x: hidden` sliced their right edge -- text cut mid-glyph with
    no scrollbar to say so. `pre-wrap` plus `overflow-wrap: anywhere` on the parent did not break

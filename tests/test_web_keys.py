@@ -1,4 +1,4 @@
-"""Tests for the terminal key pad and the panel/session layering in web/index.html.
+"""Tests for the terminal key pad, the composer and the panel/session layering in web/index.html.
 
 Both are geometry, not markup, so both are measured in a real browser rather than asserted against
 CSS text: an inverted-T arrow cluster is a claim about where the buttons LAND, and "the settings
@@ -548,6 +548,147 @@ class WebToggleStateTests(unittest.TestCase):
           return out;
         }""")
         self.assertEqual([m["include_tools"] for m in sent], [True])
+
+
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+@unittest.skipIf(_chrome() is None, "no chromium build available")
+class WebComposerExpansionTests(unittest.TestCase):
+    """The box a phone types into: one row at rest, grown to what it holds, capped, and put back.
+
+    It was a single-line `<input>`, which cannot wrap, so an 86-character sentence measured 725px
+    of text in a 182px box -- 543px of it hidden behind the caret, about 21 characters visible --
+    and the row stayed 43px no matter how much was typed, under a soft keyboard that covers the
+    bottom third of the screen. It is a `<textarea rows="1">` now. Measured rather than asserted
+    against stylesheet text, because every claim here is about geometry: how tall the box is, what
+    is inside it, and where the dock buttons sit once it grows.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = _open_page()
+        cls.page.evaluate("""() => {
+          ws = {readyState: 1, sent: [], send(p) { this.sent.push(p); }};
+          activePane = 'wA:p1';
+          agents = [];
+        }""")
+
+    def setUp(self):
+        # The composer lives inside the session view, which is `display: none` until a pane opens.
+        self.page.evaluate("""() => {
+          document.getElementById('terminalView').classList.add('active');
+          const i = document.getElementById('termInput');
+          ws.sent.length = 0;
+          i.value = '';
+          // The resting height, without calling the helper under test: a copy of this file run
+          // against the pre-textarea tree has no collapseComposer, and its failures should come
+          // from the assertions rather than from setUp blowing up.
+          i.style.height = '';
+        }""")
+
+    def measure(self):
+        return self.page.evaluate("""() => {
+          const row = document.querySelector('.term-input').getBoundingClientRect();
+          const i = document.getElementById('termInput');
+          const box = i.getBoundingClientRect();
+          const buttons = [...document.querySelectorAll('.term-input > button')]
+                            .filter(b => b.offsetParent);
+          return {row: Math.round(row.height), box: Math.round(box.height),
+                  boxBottom: Math.round(box.bottom),
+                  vh: window.innerHeight,
+                  value: i.value,
+                  scrollWidth: i.scrollWidth, clientWidth: i.clientWidth,
+                  scrollHeight: i.scrollHeight, clientHeight: i.clientHeight,
+                  buttonHeights: buttons.map(b => Math.round(b.getBoundingClientRect().height)),
+                  buttonBottoms: buttons.map(b => Math.round(b.getBoundingClientRect().bottom)),
+                  sent: ws.sent.map(m => JSON.parse(m))};
+        }""")
+
+    def type(self, text):
+        self.page.evaluate("""t => {
+          const i = document.getElementById('termInput');
+          i.focus();
+          i.value = t;
+          i.dispatchEvent(new Event('input', {bubbles: true}));
+        }""", text)
+
+    def test_the_markup_still_carries_the_keyboard_hints(self):
+        """The tag change is the fix, but every attribute in that line has a job: `send` is the
+        phone's send key, and the opt-outs are what stop a password manager offering to fill the
+        message box (the page holds the relay's token field too)."""
+        got = self.page.evaluate("""() => {
+          const i = document.getElementById('termInput');
+          return {tag: i.tagName, rows: i.getAttribute('rows'),
+                  enterkeyhint: i.getAttribute('enterkeyhint'),
+                  autocomplete: i.getAttribute('autocomplete'),
+                  autocapitalize: i.getAttribute('autocapitalize'),
+                  spellcheck: i.getAttribute('spellcheck'),
+                  onePassword: i.hasAttribute('data-1p-ignore'),
+                  lastpass: i.getAttribute('data-lpignore')};
+        }""")
+        self.assertEqual(got, {"tag": "TEXTAREA", "rows": "1", "enterkeyhint": "send",
+                               "autocomplete": "off", "autocapitalize": "off",
+                               "spellcheck": "false", "onePassword": True,
+                               "lastpass": "true"})
+
+    def test_an_empty_box_is_still_the_one_row_strip(self):
+        height = self.measure()["row"]
+        self.assertLess(height, 47, f"the resting input row is back up to {height}px")
+
+    def test_the_box_grows_until_what_was_typed_is_all_visible(self):
+        """The complaint in one line: the text you are writing has to be readable while you write
+        it, which a single-line box could not do -- it hid 543px of the sentence off to the right."""
+        self.type("this is a long line of typing that a human would actually write on a phone to an agent")
+        got = self.measure()
+        self.assertEqual(len(got["value"]), 86)
+        self.assertGreater(got["box"], 60, f"the box did not grow: {got['box']}px")
+        self.assertLessEqual(got["scrollWidth"], got["clientWidth"] + 1,
+                             "text is still hidden sideways instead of wrapping")
+        self.assertLessEqual(got["scrollHeight"], got["clientHeight"] + 1,
+                             "the text is wrapped but still scrolls inside the box")
+
+    def test_the_grown_box_stops_at_the_cap_and_scrolls_instead(self):
+        """40% of the viewport is the ceiling: past that the output being read has nowhere left to
+        go, so the box scrolls inside itself rather than eating the pane."""
+        self.type("long word " * 300)
+        got = self.measure()
+        self.assertLessEqual(got["box"], round(got["vh"] * 0.42),
+                             f"the box took {got['box']}px of a {got['vh']}px viewport")
+        self.assertGreater(got["box"], 60, "a 3000-character value should still be a grown box")
+        self.assertGreater(got["scrollHeight"], got["clientHeight"],
+                           "past the cap the box has to scroll, not clip")
+
+    def test_the_dock_buttons_do_not_stretch_with_the_box(self):
+        """A flex row stretches its children to the tallest, so growing the composer would have
+        dragged /, attach, the two docks and Send into 300px-tall columns."""
+        rest = self.measure()
+        self.type("long word " * 300)
+        grown = self.measure()
+        self.assertLessEqual(max(grown["buttonHeights"]) - min(grown["buttonHeights"]), 2,
+                             f"the buttons disagree about their height: {grown['buttonHeights']}")
+        self.assertEqual(grown["buttonHeights"], rest["buttonHeights"])
+        self.assertEqual(grown["buttonBottoms"], rest["buttonBottoms"],
+                         "the buttons moved with the box instead of staying on the bottom row")
+
+    def test_closing_the_box_puts_the_strip_back(self):
+        self.type("long word " * 60)
+        self.assertGreater(self.measure()["box"], 60)
+        self.page.evaluate("() => document.getElementById('termInput').blur()")
+        got = self.measure()
+        self.assertLess(got["row"], 47, f"the row stayed at {got['row']}px after closing")
+        self.assertTrue(got["value"], "closing the box must not throw the text away")
+
+    def test_enter_sends_one_line_and_puts_the_box_back(self):
+        """Enter is still the send path, and a textarea would otherwise insert a newline -- every
+        relay message this app sends is one line."""
+        self.type("run tests")
+        self.page.evaluate("""() => document.getElementById('termInput')
+          .dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}))""")
+        got = self.measure()
+        self.assertEqual(got["value"], "", "the box was not cleared")
+        self.assertLess(got["row"], 47, "the box did not collapse after sending")
+        self.assertEqual([m["type"] for m in got["sent"]], ["send_text", "send_keys"])
+        self.assertEqual(got["sent"][0]["text"], "run tests")
+        self.assertNotIn("\n", got["sent"][0]["text"])
 
 
 if __name__ == "__main__":

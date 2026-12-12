@@ -227,6 +227,8 @@ function insertAtCaret(text) {
   input.value = before + lead + word + trail + after;
   const caret = (before + lead + word + trail).length;
   input.setSelectionRange(caret, caret);
+  // A path is long and arrives without a keystroke, so nothing else would grow the box.
+  autosizeComposer();
 }
 
 // A paste of plain text is left to the browser; only one that actually queued files is taken.

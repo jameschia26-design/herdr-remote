@@ -159,12 +159,27 @@ function respond(t, promptId){
   document.getElementById('quickActions').innerHTML='';
   setTimeout(refreshPane,500);
 }
+// The composer is one row until it needs more: a single-line input could not wrap, so a phone
+// showed a fifth of a sentence with the rest behind the caret and the row never grew. A textarea
+// can, so it is grown to its own content -- capped by max-height in the stylesheet at 40% of the
+// viewport, which then scrolls instead of eating the output above it. +offset-client is the
+// border, which scrollHeight does not count; without it the last line keeps a scrollbar.
+function autosizeComposer(){
+  const i=document.getElementById('termInput');
+  i.style.height='auto';
+  i.style.height=(i.scrollHeight+i.offsetHeight-i.clientHeight)+'px';
+}
+// Closing the box puts the strip back, so text left in it does not hold the output off the screen
+// while nothing is being typed.
+function collapseComposer(){document.getElementById('termInput').style.height='';}
 let imeComposing = false, imeEndedAt = 0;
 {
   const ti = document.getElementById('termInput');
   ti.addEventListener('compositionstart',()=>{imeComposing=true;});
   ti.addEventListener('compositionend',()=>{imeComposing=false;imeEndedAt=Date.now();});
-  ti.addEventListener('input',()=>{if(!document.getElementById('sendError').hidden)hideSendError();});
+  ti.addEventListener('input',()=>{if(!document.getElementById('sendError').hidden)hideSendError();autosizeComposer();});
+  ti.addEventListener('focus',autosizeComposer);
+  ti.addEventListener('blur',collapseComposer);
   ti.addEventListener('keydown',e=>{
     if(e.key!=='Enter')return;
     // Enter belongs to the IME while composing - intercepting it drops the preedit

@@ -870,28 +870,31 @@ function setupLongPress(el, type, id, name) {
 function sendText() {
   if(imeComposing)return;
   const i=document.getElementById('termInput');
-  if(!i.value||!activePane)return;
+  // A textarea holds newlines the single-line input stripped for free, and every relay message
+  // this app sends is one line of text -- so fold them into spaces on the way out.
+  const text=i.value.replace(/\s*[\r\n]+\s*/g,' ');
+  if(!text||!activePane)return;
   // send() on a socket that is not OPEN is dropped without a word, and a phone's socket is
   // closed every time the page sleeps -- so keep the text rather than clearing it into nothing.
   if(!ws||ws.readyState!==WebSocket.OPEN){showSendError('Not connected. Your text is still here.');return;}
   hideSendError();
-  lastSent={pane_id:activePane,text:i.value};
+  lastSent={pane_id:activePane,text};
   const agent=agents.find(a=>a.pane_id===activePane);
   if (!agent && shellPane(activePane)) {
     // One message rather than send_text + Enter: the relay runs both halves and audits it as
     // respond_shell, which is the line that says a command was run rather than text typed.
-    ws.send(JSON.stringify({type:'respond',pane_id:activePane,text:i.value}));
-    i.value='';
+    ws.send(JSON.stringify({type:'respond',pane_id:activePane,text}));
+    i.value=''; autosizeComposer();
     setTimeout(refreshPane,400);
     return;
   }
   if(agent&&agent.status==='blocked') {
-    ws.send(JSON.stringify({type:'respond',pane_id:activePane,prompt_id:agent.prompt_id,text:i.value}));
+    ws.send(JSON.stringify({type:'respond',pane_id:activePane,prompt_id:agent.prompt_id,text}));
   } else {
-    ws.send(JSON.stringify({type:'send_text',pane_id:activePane,text:i.value}));
+    ws.send(JSON.stringify({type:'send_text',pane_id:activePane,text}));
     ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:['Enter']}));
   }
-  i.value=''; setTimeout(refreshPane,500);
+  i.value=''; autosizeComposer(); setTimeout(refreshPane,500);
 }
 // A one-line notice above the input for text that did not reach the pane. Cleared by typing,
 // by the next send, and by switching panes.

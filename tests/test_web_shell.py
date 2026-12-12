@@ -302,10 +302,55 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; loadMore()")
         read = self.sent()[0]
         self.assertEqual(read["source"], "recent")
-        self.assertEqual(read["lines"], 600)
+        self.assertEqual(read["lines"], self.page.evaluate("PANE_LINES_MAX"))
 
         self.page.evaluate("window.__sent = []; mirrorTick()")
         self.assertEqual(self.sent(), [], "the tick replaced the page the reader had paged back to")
+
+    def test_one_tap_buys_the_whole_window_the_clamp_allows(self):
+        """Stepping 200 -> 600 -> 1000 charged two taps and two round trips to reach the end of
+        the line, and herdr and the relay both clamp there (relay MAX_READ_LINES), so the second
+        tap could never have bought anything the first one could not. Measured on a 390x844 phone
+        against the old window: three taps to the clamp, then a fourth that sent no read at all."""
+        self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; loadMore()")
+        self.assertEqual([m["lines"] for m in self.sent()],
+                         [self.page.evaluate("PANE_LINES_MAX")])
+        self.page.evaluate("window.__sent = []; loadMore()")
+        self.assertEqual(self.sent(), [], "a tap past the clamp asked herdr for a bigger window")
+
+    def more_row(self):
+        """What the reader can see of the row above the output."""
+        return self.page.evaluate("""() => {
+          const shown = id => getComputedStyle(document.getElementById(id)).display !== 'none';
+          return {row: shown('termMore'), button: shown('termMoreBtn'),
+                  note: document.getElementById('termMoreNote').textContent};
+        }""")
+
+    def test_the_dead_end_is_never_silent(self):
+        """At the clamp the old page answered with nothing at all: no control, no message, so
+        "that is all herdr keeps" and "this app is stuck" looked exactly the same from a phone
+        (probed at 1000 rows: zero buttons mentioning history, no note text). The row is the
+        difference, and it costs no pixels until there is something to say."""
+        self.page.evaluate("openTerminal('wE:p2'); userScrolledUp = false; renderMoreRow()")
+        self.assertEqual(self.more_row(),
+                         {"row": True, "button": True, "note": ""},
+                         "a pane with a ring and window left to grow offered no control")
+
+        self.page.evaluate("loadMore(); userScrolledUp = true; renderMoreRow()")
+        self.assertEqual(self.more_row(),
+                         {"row": True, "button": False,
+                          "note": self.page.evaluate("MORE_EXHAUSTED")},
+                         "the clamp was reached and nothing said so")
+
+        self.page.evaluate("openTerminal('wE:pH'); userScrolledUp = true; renderMoreRow()")
+        self.assertEqual(self.more_row(),
+                         {"row": True, "button": False,
+                          "note": self.page.evaluate("MORE_NO_RING")},
+                         "a pane herdr keeps no ring for did not say why there is nothing older")
+
+        self.page.evaluate("userScrolledUp = false; renderMoreRow()")
+        self.assertEqual(self.more_row(), {"row": False, "button": False, "note": ""},
+                         "the row was in the flow at the bottom of a live pane")
 
     def test_refresh_is_the_way_back_to_the_live_screen(self):
         """A bare re-read would fetch the same page of history again -- a button that does nothing.

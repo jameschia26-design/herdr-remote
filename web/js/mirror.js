@@ -185,14 +185,25 @@ function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
   activePane = null; clearInterval(refreshInterval); markOpenCard();
+  renderMoreRow();
   document.getElementById('terminalView').classList.remove('active');
   document.getElementById('agentListView').style.display = '';
 }
 
 // The mirror's scrollback window. herdr clamps pane.read at ~1000 lines and doesn't say so --
 // 1000, 1500 and 5000 all come back with the same 1000 rows -- so the old 5000 ceiling only ever
-// bought bigger requests that fetched nothing new.
-const PANE_LINES_BASE = 200, PANE_LINES_STEP = 400, PANE_LINES_MAX = 1000;
+// bought bigger requests that fetched nothing new. The relay refuses to pretend as well
+// (relay/herdr_relay.py, MAX_READ_LINES), so PANE_LINES_MAX is the whole of what exists.
+//
+// BASE is what the 3s tick reads while following, and it stays small: a 1000-line tick is 125.7KB
+// every 3 seconds down the tunnel, 42KB/s, for output behind the reader. Depth is on demand
+// instead, and "on demand" is ONE tap (loadMore), not a step.
+//
+// Measured on a 390x844 phone, mirroring a 1000-row shell pane: base font 12.24px, line-height
+// 16.52px, .term-content 705px tall and 6610px of scrollHeight at 200 rows -- long lines wrap, so
+// 1000 pane rows render as ~2003 visual rows and 33051px. 200 is ~8 screens of history and 1000 is
+// ~47 of them.
+const PANE_LINES_BASE = 200, PANE_LINES_MAX = 1000;
 let paneLines = PANE_LINES_BASE;
 
 // How deep a scrollback read on the open pane could ever go (relay: `scrollback`, from herdr's
@@ -252,6 +263,7 @@ function followPane() {
   paneFollowing = true;
   paneLines = PANE_LINES_BASE;
   refreshPane();
+  renderMoreRow();
 }
 function loadMore() {
   if (!canLoadMore()) return;
@@ -264,8 +276,34 @@ function loadMore() {
   // paneLines had grown to -- 125.7KB per tick at the 1000-line ceiling, 42KB/s down a tunnel, for
   // output the reader has already scrolled away from.
   paneFollowing = false;
-  paneLines = Math.min(paneLines + PANE_LINES_STEP, PANE_LINES_MAX);
+  // The whole window, not a slice of it. Stepping 200 -> 600 -> 1000 charged the reader two taps
+  // and two round trips to arrive where one tap can, which is most of what "I cannot scroll up and
+  // see a lot of information" meant. Measured on that phone before this: three taps to the clamp,
+  // then a fourth that sent no read at all and left nothing on the page to say why.
+  paneLines = PANE_LINES_MAX;
   refreshPane();
+  renderMoreRow();
+}
+
+// The row above the output that answers "is there older output, and how do I get it". Before it,
+// the clamp was a silent dead end: at 1000 rows no control and no message existed anywhere on the
+// page (probed: zero buttons mentioning history, no note text), so a reader scrolling up could not
+// tell "that is all there is" from "this app is stuck".
+//
+// The note is only shown once the reader has scrolled up -- that is the moment they are asking for
+// history -- while the button is shown wherever a bigger read is still possible. It is a BUTTON
+// and never a tick: a 1000-row read on an alt-screen agent pane is the relay's expensive path.
+const MORE_EXHAUSTED = 'Nothing older is kept.';
+const MORE_NO_RING = 'This pane keeps no scrollback.';
+function renderMoreRow() {
+  const row = document.getElementById('termMore');
+  if (!row) return;
+  const more = !!activePane && canLoadMore();
+  const note = !more && activePane && userScrolledUp
+    ? (paneScrollback() === 0 ? MORE_NO_RING : MORE_EXHAUSTED) : '';
+  document.getElementById('termMoreBtn').style.display = more ? '' : 'none';
+  document.getElementById('termMoreNote').textContent = note;
+  row.style.display = (more || note) ? '' : 'none';
 }
 
 // Every toggle in the session view says whether its panel is open through `aria-pressed`, and the

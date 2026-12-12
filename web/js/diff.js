@@ -138,6 +138,8 @@ function handleMessage(msg) {
           `${shell.label||shell.project||shell.pane_id} · ${msg.process.name}`;
       }
     }
+    // The row's own inputs -- the window, the ring, the held page -- arrive with this read.
+    renderMoreRow();
     const el = document.getElementById('termContent');
     // A read that was already in flight when the drag started, or a manual refresh: the tick's own
     // guard catches neither, and the line the reader is selecting inside can still be the line

@@ -186,7 +186,10 @@ document.getElementById('termContent').addEventListener('scroll', function() {
   userScrolledUp = (el.scrollHeight - el.scrollTop - el.clientHeight) > 50;
   const moved = el.scrollTop !== mirrorScrollTop;
   mirrorScrollTop = el.scrollTop;
+  // The explicit control is the affordance; this auto-load is the gesture that still works if the
+  // reader never finds it. Both end in the same read.
   if (moved && el.scrollTop === 0 && el.scrollHeight > el.clientHeight) loadMore();
+  renderMoreRow();
 });
 document.getElementById('historyContent').addEventListener('scroll', function() {
   if (this.scrollTop <= 4) loadOlderHistory();

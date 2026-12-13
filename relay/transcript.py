@@ -13,6 +13,7 @@ locate+parse pair, one line in HARNESSES (plus PATH_HARNESSES if it hands over a
 than an id) and, when its session ids are not bare uuids, one line in ID_VALUE_RES -- nothing else
 in here or in the relay is harness-specific.
 """
+import base64
 import difflib
 from datetime import datetime, timezone
 import glob
@@ -86,6 +87,7 @@ KIMI_ROOTS = _roots_env("HERDR_KIMI_ROOTS", [os.path.expanduser("~/.kimi-code/se
 # Remote roots stay unexpanded: they are shell words for the remote host, whose $HOME is not ours.
 REMOTE_ROOTS = _roots_env("HERDR_REMOTE_CLAUDE_ROOTS", ["$HOME/.claude/projects"])
 REMOTE_CODEX_ROOTS = _roots_env("HERDR_REMOTE_CODEX_ROOTS", ["$HOME/.codex/sessions"])
+REMOTE_PI_ROOTS = _roots_env("HERDR_PI_ROOTS_REMOTE", ["$HOME/.pi/agent/sessions"])
 MAX_BYTES = _int_env("HERDR_TRANSCRIPT_MAX_BYTES", 64 * 1024 * 1024)
 TAIL_BYTES = _int_env("HERDR_TRANSCRIPT_TAIL_BYTES", 8 * 1024 * 1024)
 # Remote is stingier than local: the bytes cross a network, and the biggest transcript on this
@@ -653,6 +655,25 @@ def parse_pi(lines):
     return turns, ""
 
 
+def pi_path_from_id(uuid, roots=None):
+    """The transcript file for a pi session uuid.
+
+    herdr normally hands pi over as an absolute `path`, but on some hosts it reports a bare `id` --
+    the uuid a session file ends with (`<timestamp>_<uuid>.jsonl`). The uuid is the only part
+    trusted: UUID_RE matches it first, then it is globbed inside a configured root and the result
+    goes back through locate_pi's containment check, so a hostile ref can at most name a file that
+    already exists under the sessions tree.
+    """
+    if not isinstance(uuid, str) or not UUID_RE.match(uuid):
+        return None
+    for root in (roots if roots is not None else PI_ROOTS):
+        found = glob.glob(os.path.join(os.path.expanduser(root), "**", f"*_{uuid}.jsonl"),
+                          recursive=True)
+        if found:
+            return locate_pi(found[0], roots)
+    return None
+
+
 def locate_pi(path_value, roots=None):
     """pi hands over an absolute path; return it only if it sits inside a configured root.
 
@@ -813,6 +834,50 @@ def locate_claude(session_value, roots=None):
 REMOTE_ROOT_RE = re.compile(r"\A[A-Za-z0-9_./~$-]+\Z")
 
 
+# A host whose `ssh host <command>` lands in cmd.exe cannot run the POSIX probe at all: it answers
+# "'sh' is not recognized". Seen on james-pchome. The PowerShell twin below does the same three
+# things (NOFILE / CACHED / SIZE+tail) for pi, and the answer is cached per host so the doomed POSIX
+# attempt is paid once.
+NO_POSIX_SHELL_HINTS = ("is not recognized as an internal or external command",
+                        "CommandNotFoundException")
+_no_shell_hosts = {}
+
+
+def remote_probe_powershell(uuid, expected_size, tail_bytes):
+    """The pi probe for a Windows host: same frame (NOFILE / CACHED / SIZE+tail), PowerShell.
+
+    `uuid` is already matched by UUID_RE, and it lands in a single-quoted string, so it can only
+    name a session file that exists under the profile's sessions tree.
+    """
+    if not UUID_RE.match(uuid or ""):
+        raise ValueError("no usable remote transcript ref")
+    tail = int(tail_bytes)
+    size = int(expected_size or 0)
+    shortcut = (f"if($s -eq {size}){{ 'CACHED'; exit 0 }}; " if size > 0 else "")
+    return (
+        "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';"
+        "$root=Join-Path $env:USERPROFILE '.pi\\agent\\sessions';"
+        f"$f=Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*_{uuid}.jsonl' "
+        "-ErrorAction SilentlyContinue | Select-Object -First 1;"
+        "if(-not $f){ 'NOFILE'; exit 0 };"
+        "$s=$f.Length;"
+        + shortcut +
+        "'SIZE ' + $s;"
+        "$fs=[IO.File]::OpenRead($f.FullName);"
+        f"$start=[Math]::Max(0, $s - {tail});"
+        "$fs.Position=$start;"
+        "$buf=New-Object byte[] ($s - $start);"
+        "$n=$fs.Read($buf, 0, $buf.Length);"
+        "$fs.Dispose();"
+        "[Console]::OpenStandardOutput().Write($buf, 0, $n)"
+    )
+
+
+def powershell_command(script):
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
+
+
 def remote_probe_script(session_value, roots, expected_size, tail_bytes, harness="claude"):
     """A POSIX script that answers NOFILE / CACHED / SIZE+tail in one round trip.
 
@@ -826,10 +891,14 @@ def remote_probe_script(session_value, roots, expected_size, tail_bytes, harness
     safe_roots = [root for root in roots if REMOTE_ROOT_RE.match(root)]
     if not safe_roots:
         raise ValueError("no usable remote transcript root")
-    if harness not in {"claude", "codex"} or not UUID_RE.match(session_value):
+    if harness not in {"claude", "codex", "pi"} or not UUID_RE.match(session_value):
         raise ValueError("no usable remote transcript ref")
-    suffixes = (f"*/*/*/rollout-*-{session_value}.jsonl", f"rollout-*-{session_value}.jsonl") \
-        if harness == "codex" else (f"*/{session_value}.jsonl",)
+    if harness == "codex":
+        suffixes = (f"*/*/*/rollout-*-{session_value}.jsonl", f"rollout-*-{session_value}.jsonl")
+    elif harness == "pi":
+        suffixes = (f"*/*_{session_value}.jsonl", f"*/*/*_{session_value}.jsonl")
+    else:
+        suffixes = (f"*/{session_value}.jsonl",)
     candidates = " ".join(f"{root}/{suffix}" for root in safe_roots for suffix in suffixes)
     shortcut = (
         f'[ "$s" = "{int(expected_size)}" ] && {{ echo CACHED; exit 0; }}; '
@@ -843,6 +912,15 @@ def remote_probe_script(session_value, roots, expected_size, tail_bytes, harness
         'echo "SIZE $s"; '
         f'tail -c {int(tail_bytes)} "$f"'
     )
+
+
+def _run_powershell_probe(remote, uuid, expected_size, ssh_args=()):
+    """The pi probe on a host whose ssh has no POSIX shell. Returns (returncode, stdout)."""
+    command = powershell_command(remote_probe_powershell(uuid, expected_size, REMOTE_TAIL_BYTES))
+    proc = subprocess.run(["ssh", *ssh_args, remote, command], capture_output=True,
+                          timeout=REMOTE_TIMEOUT)
+    _no_shell_hosts[remote] = proc.returncode == 0
+    return proc.returncode, proc.stdout
 
 
 def _default_remote_runner(remote, script, ssh_args=()):
@@ -996,9 +1074,22 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
     # value we glob for. Validate the ref shape against what this harness actually uses -- a ref
     # we cannot make sense of is "no session", whatever the harness.
     if harness in PATH_HARNESSES:
-        if kind != "path" or not isinstance(value, str) or not value:
+        if kind == "id" and harness == "pi":
+            # herdr reports pi's session either as an absolute path or as the uuid its file ends
+            # with. Locally that uuid resolves to a file we then contain; remotely the uuid is all
+            # that crosses, and the far side's probe is the only thing that may resolve it.
+            if not (isinstance(value, str) and UUID_RE.match(value)):
+                return _unavailable("no-session", agent)
+            if not remote:
+                resolved = pi_path_from_id(value)
+                if not resolved:
+                    return _unavailable("no-log", agent)
+                value, kind = resolved, "path"
+        if kind not in {"path", "id"} or not isinstance(value, str) or not value:
             if log and session:
                 log.info("transcript: %r session ref kind %r not usable", harness, kind)
+            return _unavailable("no-session", agent)
+        if kind == "id" and harness != "pi":
             return _unavailable("no-session", agent)
     else:
         if kind != "id":
@@ -1017,8 +1108,12 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
             log.info("transcript: no reader for harness %r", harness)
         return _unavailable("unsupported", harness)
     locate, parse = entry
-    # Remote lookup needs a harness-specific path, not another harness's glob (or a raw path ref).
-    if remote and harness not in {"claude", "codex"}:
+    # Remote lookup needs a harness-specific glob, not a raw path ref: claude, codex and pi each
+    # name the shape of their session file, and pi's is resolved on the far side.
+    if remote and harness not in {"claude", "codex", "pi"}:
+        return _unavailable("unsupported", harness)
+    if remote and harness == "pi" and kind == "path":
+        # A remote path ref is only trusted if it is one the far side can re-derive from an id.
         return _unavailable("unsupported", harness)
 
     try:
@@ -1071,10 +1166,20 @@ def _load_local(value, locate, parse):
 def _load_remote(value, parse, remote, ssh_args, remote_runner, harness="claude"):
     """Read the harness's own path shape, keeping its remote parse cache separate too."""
     key = (remote, harness, value)
-    roots = REMOTE_CODEX_ROOTS if harness == "codex" else REMOTE_ROOTS
+    roots = (REMOTE_CODEX_ROOTS if harness == "codex"
+             else REMOTE_PI_ROOTS if harness == "pi" else REMOTE_ROOTS)
     runner = remote_runner or _default_remote_runner
-    script = remote_probe_script(value, roots, cache_peek_size(key), REMOTE_TAIL_BYTES, harness=harness)
-    returncode, blob = runner(remote, script, ssh_args)
+    expected = cache_peek_size(key)
+    if harness == "pi" and _no_shell_hosts.get(remote):
+        # Already known: this host has no `sh`, so do not spend a round trip proving it again.
+        returncode, blob = _run_powershell_probe(remote, value, expected, ssh_args)
+    else:
+        script = remote_probe_script(value, roots, expected, REMOTE_TAIL_BYTES, harness=harness)
+        returncode, blob = runner(remote, script, ssh_args)
+        if returncode != 0 and harness == "pi":
+            # A Windows host has no `sh` to hand the probe to; the PowerShell twin of the same
+            # probe answers there, and the host is remembered so the attempt is paid once.
+            returncode, blob = _run_powershell_probe(remote, value, expected, ssh_args)
     if returncode != 0:
         raise OSError(f"ssh transcript read failed on {remote} with exit {returncode}")
     header, _, body = blob.partition(b"\n")

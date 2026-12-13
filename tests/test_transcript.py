@@ -535,6 +535,37 @@ class RemoteTests(unittest.TestCase):
         body = "".join(json.dumps(item) + "\n" for item in rows).encode()
         return f"SIZE {size if size is not None else len(body)}\n".encode() + body
 
+    def test_a_windows_host_answers_the_pi_probe_over_powershell(self):
+        """james-pchome's ssh lands in cmd.exe, which has no `sh` to hand the POSIX probe to. The
+        PowerShell twin answers the same NOFILE/CACHED/SIZE+tail frame, and pi is the one harness
+        whose ref is a uuid the far side resolves itself."""
+        rows = [pi_message("user", [{"type": "text", "text": "over there"}], mid="m1")]
+        seen = []
+
+        def runner(remote, script, ssh_args=()):
+            seen.append(script)
+            return 1, b""
+
+        with mock.patch.object(transcript, "_run_powershell_probe",
+                               return_value=(0, self.rows_blob(rows))) as ps:
+            body = transcript.history({"agent": "pi", "kind": "id", "value": SESSION},
+                                      remote="win-box", agent="pi", remote_runner=runner)
+        self.assertIsNone(body["unavailable"])
+        self.assertEqual([m["text"] for m in body["messages"]], ["over there"])
+        self.assertEqual(len(seen), 1, "the POSIX probe was not tried first")
+        self.assertEqual(ps.call_args.args[0], "win-box")
+        self.assertEqual(ps.call_args.args[1], SESSION)
+
+    def test_the_pi_probe_refuses_anything_but_a_uuid(self):
+        for value in ("../x", "1b3d9f8a2c4e4a6b8d0f112233445566", ""):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                transcript.remote_probe_powershell(value, 0, 4096)
+        script = transcript.remote_probe_powershell(SESSION, 4096, 4096)
+        self.assertIn("NOFILE", script)
+        self.assertIn("CACHED", script)
+        self.assertIn("'SIZE '", script)
+        self.assertIn(SESSION, script)
+
     def test_a_size_frame_and_a_tail_become_turns(self):
         calls = []
 
@@ -699,9 +730,31 @@ class PiTests(unittest.TestCase):
             body = mod.history({"agent": "pi", "kind": "path", "value": str(path)}, agent="pi")
             self.assertEqual(body["unavailable"], "no-log")
 
-    def test_pi_with_an_id_kind_is_no_session(self):
-        body = transcript.history({"agent": "pi", "kind": "id", "value": SESSION}, agent="pi")
-        self.assertEqual(body["unavailable"], "no-session")
+    def test_pi_reported_as_an_id_is_looked_up_in_the_sessions_tree(self):
+        """herdr reports pi's session either as an absolute path or as the uuid its file ends with,
+        and this host's pi panes use the second form."""
+        with tempfile.TemporaryDirectory() as root:
+            day = Path(root) / "-home-someone-project"
+            day.mkdir()
+            (day / f"2026-12-12T12-22-42-187Z_{SESSION}.jsonl").write_text(
+                json.dumps(pi_message("user", [{"type": "text", "text": "hi"}])) + "\n")
+            mod = load_transcript({"HERDR_PI_ROOTS": root})
+            body = mod.history({"agent": "pi", "kind": "id", "value": SESSION}, agent="pi")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual(body["messages"][0]["text"], "hi")
+
+    def test_a_pi_id_with_no_file_under_those_roots_is_no_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            mod = load_transcript({"HERDR_PI_ROOTS": root})
+            body = mod.history({"agent": "pi", "kind": "id", "value": SESSION}, agent="pi")
+            self.assertEqual(body["unavailable"], "no-log")
+
+    def test_a_pi_id_that_is_not_a_uuid_never_becomes_a_path(self):
+        for value in ("../../etc/passwd", "0a26c22-8ef2-71a5-a423-b2be42abe96b", ""):
+            with self.subTest(value=value):
+                body = transcript.history({"agent": "pi", "kind": "id", "value": value},
+                                          agent="pi")
+                self.assertEqual(body["unavailable"], "no-session")
 
     def test_claude_with_a_path_kind_is_no_session(self):
         body = transcript.history({"agent": "claude", "kind": "path", "value": "/tmp/x.jsonl"},

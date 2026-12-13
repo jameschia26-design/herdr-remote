@@ -345,9 +345,19 @@ function resetOlder() {
   const box = document.getElementById('termOlder');
   if (box) box.remove();
 }
-// Offered only where the terminal has nothing to give: a pane with real scrollback keeps paging it.
+// Where the older text is a conversation rather than terminal output.
+//
+// An agent pane is a full-screen app and herdr keeps no terminal scrollback for it (its own help:
+// alternate-screen rows do not enter host scrollback) -- and asking anyway is not cheap, the harvest
+// the relay runs to prove that costs ~31ms per line, so the reader waited seconds to be told there
+// was nothing. Such a pane is offered its transcript straight away instead. A shell pane keeps
+// paging its terminal ring, and only falls back here once a read has proved it holds one screen.
 function olderOffered() {
-  return !!activePane && paneExhausted && paneRows <= ONE_SCREEN_ROWS;
+  if (!activePane) return false;
+  // A pane with an agent is a full-screen app, every time. A shell keeps its terminal ring, and only
+  // reaches this fallback once a read has proved that ring is one screen (or absent).
+  if (agents.find(a => a.pane_id === activePane)) return true;
+  return paneExhausted && paneRows <= ONE_SCREEN_ROWS;
 }
 function olderBox() {
   const el = document.getElementById('termContent');
@@ -424,8 +434,10 @@ function renderMoreRow() {
   if (!row) return;
   const more = !!activePane && canLoadMore();
   // Where the terminal has nothing older to give, the same control asks for the older conversation
-  // instead: one button, and its label says which thing it fetches.
-  const conversation = !more && olderOffered();
+  // instead: one button, and its label says which thing it fetches. An agent pane never has terminal
+  // scrollback to page, so it gets the conversation even while a bigger read is still technically on
+  // offer -- proving that offer empty costs seconds on the relay.
+  const conversation = olderOffered();
   // Only a read that came back empty may say the history ends here. The old second message -- "this
   // pane keeps no scrollback", taken from a ring field that reads 0 on panes holding hundreds of
   // rows -- told the reader a lie and then hid the button that would have proved it.

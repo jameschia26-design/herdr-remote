@@ -328,6 +328,24 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.assertEqual(sent["limit"], self.page.evaluate("OLDER_PAGE"))
         self.assertNotIn("before", sent)
 
+    def test_an_agent_pane_is_offered_its_conversation_without_making_it_wait(self):
+        """Asking a full-screen pane for scrollback costs ~31ms per line on the relay and answers
+        with one screen, so the offer is immediate for the panes that always end that way."""
+        self.page.evaluate("openTerminal('wE:pH'); window.__sent = []; renderMoreRow()")
+        self.assertEqual(self.page.eval_on_selector("#termMoreBtn", "e => e.textContent"),
+                         "Load older conversation")
+        self.page.evaluate("loadOlderConversation()")
+        sent = [m for m in self.sent() if m["type"] == "get_history"]
+        self.assertTrue(sent, "an agent pane asked for nothing")
+        self.assertEqual(sent[0]["for"], "older")
+
+    def test_a_shell_pane_keeps_paging_its_terminal_ring_first(self):
+        """The fallback must not take the ring away from the panes that really have one."""
+        self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; renderMoreRow()")
+        self.assertEqual(self.page.eval_on_selector("#termMoreBtn", "e => e.textContent"),
+                         "Load older")
+        self.assertFalse(self.page.evaluate("olderOffered()"))
+
     def test_the_older_conversation_sits_above_the_terminal_rows_and_survives_a_read(self):
         """One scroller, not two: the block is the first child of #termContent, and the 3s
         reconciler must count it as neither a line nor something to rewrite."""
@@ -486,7 +504,7 @@ class WebShellPaneSessionTests(unittest.TestCase):
                          "a read proved the clamp was reached and nothing said so")
 
         self.page.evaluate("""() => {
-          openTerminal('wE:pH'); userScrolledUp = true; renderMoreRow();
+          openTerminal('wE:p5'); userScrolledUp = true; renderMoreRow();
         }""")
         self.assertEqual(self.more_row(),
                          {"row": True, "button": True, "note": ""},

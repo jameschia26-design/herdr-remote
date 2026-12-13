@@ -501,7 +501,7 @@ function openTerminal(paneId) {
     paneLines = PANE_LINES_BASE; paneFollowing = true; userScrolledUp = false;
     // The dead end is evidence about ONE pane's history: a bigger read that came back empty on the
     // last one must not follow the reader into the next.
-    paneExhausted = false; paneRows = 0;
+    paneExhausted = false; paneRows = 0; paneShownLines = PANE_LINES_BASE;
     // A real switch is one of the two moments the sibling row may place itself; dropping the anchor
     // here is what asks for it, and what keeps a re-entry from asking again.
     sibsAnchoredTo = null;

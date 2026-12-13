@@ -658,10 +658,11 @@ class WebMirrorScrollAxisTests(unittest.TestCase, _Selecting):
     def test_arriving_at_the_top_still_loads_more(self):
         """The feature the axis check must not cost: paging back through a shell pane's ring.
 
-        One gesture asks for the whole window now, not the next 400-line step."""
+        One gesture asks for the next window up (400 -> 800), because asking straight for the
+        ceiling can come back as one screen on a pane whose history is shorter than the request."""
         self.scroll(scrollTop=400)
         self.scroll(scrollTop=0)
-        self.assertEqual(self.reads(), [self.page.evaluate("PANE_LINES_MAX")])
+        self.assertEqual(self.reads(), [800])
 
     def test_a_selection_defers_the_bigger_read(self):
         """Hundreds of lines arrive in FRONT of what is on screen, so this is the one update the

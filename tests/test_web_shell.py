@@ -277,15 +277,58 @@ class WebShellPaneSessionTests(unittest.TestCase):
                 self.assertTrue(self.page.evaluate("canLoadMore()"),
                                 "a pane reporting no ring was still refused a bigger read")
 
+    def test_a_shorter_answer_than_the_page_on_screen_is_the_clamp_and_keeps_it(self):
+        """herdr answers a request LARGER than the history it keeps with the viewport alone.
+
+        Measured 08:0x on this host: pane w6:p99 gives 398 rows for --lines 400 and 38 rows for
+        500, 600, 700, 800 and 1000. So asking for the ceiling made the page shrink to one screen,
+        and that shrink was then read as "nothing older" about a pane holding four hundred rows.
+        A shorter answer is now thrown away and the page on screen stays where it is.
+        """
+        body = "\n".join("line %d" % i for i in range(400))
+        got = self.page.evaluate("""body => {
+          openTerminal('wE:p2');
+          handleMessage({type: 'pane_content', pane_id: 'wE:p2', content: body});
+          const rows = () => document.getElementById('termContent').children.length;
+          const before = rows();
+          loadMore();
+          handleMessage({type: 'pane_content', pane_id: 'wE:p2', content: 'one screen only'});
+          return {before: before, after: rows(), lines: paneLines, shown: paneShownLines,
+                  exhausted: paneExhausted, more: canLoadMore()};
+        }""", body)
+        self.assertEqual(got["before"], 400)
+        self.assertEqual(got["after"], 400, "the clamp's one screen replaced the page on screen")
+        self.assertEqual(got["lines"], 400, "the window did not fall back to the page on screen")
+        self.assertTrue(got["exhausted"], "the clamp was not recorded as the dead end it is")
+        self.assertFalse(got["more"])
+
+    def test_a_pane_that_only_ever_answers_with_one_screen_says_so(self):
+        """pi, vim and less draw on the alternate screen, and herdr's own help says alternate-screen
+        rows do not enter host scrollback -- so the pane really does hold one screen and the reader
+        should be told that instead of being left hunting for a control that will never appear."""
+        got = self.page.evaluate("""() => {
+          openTerminal('wE:p2');
+          acceptRead(39);
+          loadMore();
+          acceptRead(39);
+          userScrolledUp = true; renderMoreRow();
+          return {exhausted: paneExhausted,
+                  note: document.getElementById('termMoreNote').textContent,
+                  oneScreen: MORE_ONE_SCREEN, generic: MORE_EXHAUSTED};
+        }""")
+        self.assertTrue(got["exhausted"])
+        self.assertEqual(got["note"], got["oneScreen"])
+        self.assertNotEqual(got["note"], got["generic"])
+
     def test_a_read_that_returns_nothing_new_is_what_declares_the_dead_end(self):
         """The only honest "nothing older": the bigger read came back with nothing more."""
         got = self.page.evaluate("""p => {
           openTerminal(p);
           const window = paneLines;
-          noteReadRows(window);
+          acceptRead(window);
           const offered = canLoadMore();
           loadMore();
-          noteReadRows(window);
+          acceptRead(window);
           return {window: window, offered: offered,
                   exhausted: paneExhausted, again: canLoadMore()};
         }""", "wE:p2")
@@ -322,17 +365,24 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; loadMore()")
         read = self.sent()[0]
         self.assertEqual(read["source"], "recent")
-        self.assertEqual(read["lines"], self.page.evaluate("PANE_LINES_MAX"))
+        # The next window, not the ceiling: a request past the history a pane keeps comes back as
+        # one screen (measured: 398 rows at --lines 400, 38 rows at --lines 1000 on w6:p99), so
+        # the window doubles and a shorter answer stops it.
+        self.assertEqual(read["lines"], 800)
 
         self.page.evaluate("window.__sent = []; mirrorTick()")
         self.assertEqual(self.sent(), [], "the tick replaced the page the reader had paged back to")
 
-    def test_one_tap_buys_the_whole_window_the_clamp_allows(self):
-        """Stepping 200 -> 600 -> 1000 charged two taps and two round trips to reach the end of
-        the line, and herdr and the relay both clamp there (relay MAX_READ_LINES), so the second
-        tap could never have bought anything the first one could not. Measured on a 390x844 phone
-        against the old window: three taps to the clamp, then a fourth that sent no read at all."""
+    def test_each_tap_doubles_the_window_and_the_last_one_reaches_the_ceiling(self):
+        """Doubling, not straight to the ceiling.
+
+        Asking for the biggest window can return LESS than the page on screen (398 rows at --lines
+        400, 38 at --lines 1000 on w6:p99), because herdr answers a request larger than the history
+        it keeps with the viewport. So each tap asks for the next size up, the answer is comparable
+        with the page it is growing, and a shorter one is thrown away by acceptRead()."""
         self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; loadMore()")
+        self.assertEqual([m["lines"] for m in self.sent()], [800])
+        self.page.evaluate("window.__sent = []; loadMore()")
         self.assertEqual([m["lines"] for m in self.sent()],
                          [self.page.evaluate("PANE_LINES_MAX")])
         self.assertFalse(self.page.evaluate("paneExhausted"),
@@ -361,7 +411,10 @@ class WebShellPaneSessionTests(unittest.TestCase):
         # The bigger read comes back with the rows already on screen: that, and only that, is the
         # clamp. A pane whose ring field says 0 gets the same treatment -- it is not evidence.
         self.page.evaluate("""() => {
-          loadMore(); userScrolledUp = true; noteReadRows(PANE_LINES_BASE); renderMoreRow();
+          acceptRead(PANE_LINES_BASE);            // the page the tick put on screen
+          loadMore(); userScrolledUp = true;
+          acceptRead(PANE_LINES_BASE);            // ... and the clamp answering with it again
+          renderMoreRow();
         }""")
         self.assertEqual(self.more_row(),
                          {"row": True, "button": False,
@@ -377,7 +430,8 @@ class WebShellPaneSessionTests(unittest.TestCase):
 
         # Back at the live screen with nothing older to buy: no row, no pixels spent on saying so.
         self.page.evaluate("""() => {
-          loadMore(); noteReadRows(PANE_LINES_BASE); userScrolledUp = false; renderMoreRow();
+          acceptRead(PANE_LINES_BASE); loadMore(); acceptRead(PANE_LINES_BASE);
+          userScrolledUp = false; renderMoreRow();
         }""")
         self.assertEqual(self.more_row(), {"row": False, "button": False, "note": ""},
                          "the row was in the flow at the bottom of a live pane")

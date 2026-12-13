@@ -226,18 +226,25 @@ function paneScrollback() {
   const a = paneById(activePane);
   return a ? a.scrollback : undefined;
 }
-// Rows in the last read, and whether a bigger one proved there is nothing behind them.
-let paneRows = 0, paneExhausted = false;
-function noteReadRows(rows) {
-  // A "load older" that comes back with no more rows than the live window is the only honest dead
-  // end: that is what herdr's clamp looks like from here. Measured against the window as well as
-  // the previous read, so a tick the reader never saw cannot leave the flag stuck either way.
-  if (paneLines > PANE_LINES_BASE) {
-    paneExhausted = rows <= PANE_LINES_BASE || rows <= paneRows;
-  } else {
-    paneExhausted = false;
+// Rows in the page on screen, the window that fetched it, and whether a bigger read has proved
+// there is nothing behind it.
+let paneRows = 0, paneShownLines = PANE_LINES_BASE, paneExhausted = false;
+function acceptRead(rows) {
+  const bigger = paneLines > paneShownLines;
+  if (bigger && rows <= paneRows) {
+    // An answer SHORTER than the page on screen is the clamp, not less history. herdr answers a
+    // request larger than the history it keeps with the viewport alone -- pane w6:p99 returns 398
+    // rows for --lines 400 and 38 rows for --lines 500, 800 or 1000 (measured 08:0x) -- so asking
+    // for the ceiling made the page collapse to one screen and the shrink said "nothing older"
+    // about a pane that had four hundred rows in it. Keep the page already on screen.
+    paneLines = paneShownLines;
+    paneExhausted = true;
+    return false;
   }
   paneRows = rows;
+  paneShownLines = paneLines;
+  paneExhausted = false;
+  return true;
 }
 // `scroll.max_offset_from_bottom` is NOT a depth signal, and gating on it hid the way back through
 // a pane's history: every pane on this host reports 0, and one of them still answered a 400-line
@@ -284,6 +291,7 @@ function refreshPane() {
 function followPane() {
   paneFollowing = true;
   paneLines = PANE_LINES_BASE;
+  paneShownLines = PANE_LINES_BASE;
   paneExhausted = false;
   refreshPane();
   renderMoreRow();
@@ -299,11 +307,12 @@ function loadMore() {
   // paneLines had grown to -- 125.7KB per tick at the 1000-line ceiling, 42KB/s down a tunnel, for
   // output the reader has already scrolled away from.
   paneFollowing = false;
-  // The whole window, not a slice of it. Stepping 200 -> 600 -> 1000 charged the reader two taps
-  // and two round trips to arrive where one tap can, which is most of what "I cannot scroll up and
-  // see a lot of information" meant. Measured on that phone before this: three taps to the clamp,
-  // then a fourth that sent no read at all and left nothing on the page to say why.
-  paneLines = PANE_LINES_MAX;
+  // Double the window per tap (400 -> 800 -> 1000), never straight to the ceiling: herdr answers a
+  // request bigger than the history it keeps with ONE SCREEN of output, so the biggest request can
+  // come back smaller than the page already on screen (`--lines 400` gives 398 rows on w6:p99,
+  // `--lines 1000` gives 38). Doubling keeps each step's answer comparable with the page it is
+  // growing; acceptRead() throws away a shorter one and stops there.
+  paneLines = Math.min(PANE_LINES_MAX, paneLines * 2);
   refreshPane();
   renderMoreRow();
 }
@@ -317,6 +326,12 @@ function loadMore() {
 // history -- while the button is shown wherever a bigger read is still possible. It is a BUTTON
 // and never a tick: a 1000-row read on an alt-screen agent pane is the relay's expensive path.
 const MORE_EXHAUSTED = 'Nothing older is kept.';
+// A pane that answered with one screen is not the same news as one that answered with four hundred
+// rows and then stopped: the first is a full-screen app (pi, vim, less) whose older output never
+// entered the terminal's scrollback at all, which is herdr's documented behaviour for the alternate
+// screen, and the reader can stop looking for a control that will never appear.
+const MORE_ONE_SCREEN = 'One screen only: a full-screen app keeps its own history, not the terminal.';
+const ONE_SCREEN_ROWS = 60;
 function renderMoreRow() {
   const row = document.getElementById('termMore');
   if (!row) return;
@@ -324,7 +339,8 @@ function renderMoreRow() {
   // Only a read that came back empty may say the history ends here. The old second message -- "this
   // pane keeps no scrollback", taken from a ring field that reads 0 on panes holding hundreds of
   // rows -- told the reader a lie and then hid the button that would have proved it.
-  const note = !more && activePane && userScrolledUp && paneExhausted ? MORE_EXHAUSTED : '';
+  const note = !more && activePane && userScrolledUp && paneExhausted
+    ? (paneRows <= ONE_SCREEN_ROWS ? MORE_ONE_SCREEN : MORE_EXHAUSTED) : '';
   document.getElementById('termMoreBtn').style.display = more ? '' : 'none';
   document.getElementById('termMoreNote').textContent = note;
   row.style.display = (more || note) ? '' : 'none';

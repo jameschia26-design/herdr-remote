@@ -140,7 +140,11 @@ function handleMessage(msg) {
     }
     // The row's own inputs -- the window, the rows this read actually carried, the held page --
     // arrive with this read, so the dead end is judged on evidence rather than on the ring field.
-    noteReadRows(typeof msg.content === 'string' ? msg.content.split('\n').length : 0);
+    // A shorter answer than the page on screen is the clamp: keep that page, say so, render nothing.
+    if (!acceptRead(typeof msg.content === 'string' ? msg.content.split('\n').length : 0)) {
+      renderMoreRow();
+      return;
+    }
     renderMoreRow();
     const el = document.getElementById('termContent');
     // A read that was already in flight when the drag started, or a manual refresh: the tick's own

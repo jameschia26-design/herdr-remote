@@ -430,6 +430,12 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
    pixel it takes comes off the mirror on a phone. Hidden by default (inline display:none), so the
    400px floor under .term-content and the flex column spend nothing when there is nothing to say.
    32px: the tap target the rest of this view keeps for a one-line control. */
+/* The older conversation, inside the output scroller and above the terminal rows. Marked with a
+   rule and its own heading so a transcript turn is never read as something the terminal printed. */
+.term-older { border-bottom: 1px solid var(--line, #30363d); padding: 2px 0 8px; margin-bottom: 8px; }
+.term-older-head { font-size: 11px; letter-spacing: .04em; text-transform: uppercase;
+  opacity: .6; padding: 4px 0 8px; }
+
 .term-more { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 2px 12px;
   min-height: 32px; font-size: 0.7rem; color: var(--muted); background: var(--bg);
   border-bottom: 1px solid var(--border); }

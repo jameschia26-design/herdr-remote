@@ -164,7 +164,7 @@ function handleMessage(msg) {
       el.scrollTop = el.scrollHeight;
     }
   } else if (msg.type === 'history' && msg.pane_id === activePane) {
-    receiveHistory(msg);
+    if (msg.for === 'older') receiveOlder(msg); else receiveHistory(msg);
   }
 }
 

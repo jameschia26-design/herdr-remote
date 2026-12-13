@@ -3689,6 +3689,35 @@ class RelayPaneFieldTests(unittest.TestCase):
         self.assertEqual(payload["total"], 2)
         self.assertFalse(payload["has_more"])
 
+    def test_a_history_reply_carries_back_the_reader_that_asked(self):
+        """Two readers share one reply: the conversation panel and the block paged in above a
+        one-screen pane's output. The answer says which asked, so the client need not guess."""
+        pane_id = "w0:p1"
+        session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"
+        rows = [{"type": "user", "uuid": "u1", "timestamp": "2026-08-21T00:00:00Z",
+                 "message": {"role": "user", "content": "hello"}}]
+        with loaded_relay() as relay, tempfile.TemporaryDirectory() as root:
+            project = Path(root) / "-home-someone-project"
+            project.mkdir()
+            (project / f"{session_id}.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            relay.transcript.LOCAL_ROOTS = [root]
+            relay.transcript.cache_clear()
+            relay.known_panes.add(pane_id)
+            relay.agent_cache[pane_id] = {"pane_id": pane_id, "agent": "claude"}
+            relay.pane_session_map[pane_id] = {"kind": "id", "value": session_id}
+            for marker, expected in (("older", "older"), (None, None)):
+                request = {"type": "get_history", "pane_id": pane_id}
+                if marker:
+                    request["for"] = marker
+                ws = _FakeWebSocket([json.dumps(request)])
+                with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                     mock.patch.object(relay, "run_herdr"):
+                    asyncio.run(relay.handle_client(ws))
+                payload = json.loads(ws.sent[0])
+                self.assertEqual(payload.get("for"), expected)
+                self.assertEqual(payload["total"], 1)
+
     def test_get_history_reads_codex_rollouts_locally_and_over_ssh(self):
         pane_id = "w0:p1"
         session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"

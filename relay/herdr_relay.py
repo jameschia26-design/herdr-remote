@@ -4296,7 +4296,13 @@ async def handle_client(ws):
                     remote_runner=transcript_ssh,
                     log=log,
                 )
-                await ws.send(json.dumps({"type": "history", "pane_id": pane_id, **body}))
+                reply = {"type": "history", "pane_id": pane_id, **body}
+                # The client has two readers for one reply: the conversation panel, and the block
+                # that pages older turns in above a one-screen pane's terminal rows. Which one asked
+                # comes back with the answer rather than being guessed from what is open.
+                if isinstance(msg.get("for"), str):
+                    reply["for"] = msg["for"]
+                await ws.send(json.dumps(reply))
             elif msg_type == "send_keys":
                 pane_id = msg["pane_id"]
                 request_id = msg.get("request_id")

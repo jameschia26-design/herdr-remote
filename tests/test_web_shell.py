@@ -249,6 +249,7 @@ class WebShellPaneSessionTests(unittest.TestCase):
           // The window and the dead-end flags travel with an open terminal; a test that paged back
           // would otherwise hand the next one a window at the ceiling and no button to show.
           paneLines = PANE_LINES_BASE; paneExhausted = false; paneRows = 0; userScrolledUp = false;
+          paneShownLines = PANE_LINES_BASE; resetOlder();
           ws = {readyState: 1, send: p => window.__sent.push(JSON.parse(p))};
         }""", SNAPSHOT)
 
@@ -289,7 +290,8 @@ class WebShellPaneSessionTests(unittest.TestCase):
         got = self.page.evaluate("""body => {
           openTerminal('wE:p2');
           handleMessage({type: 'pane_content', pane_id: 'wE:p2', content: body});
-          const rows = () => document.getElementById('termContent').children.length;
+          const rows = () => document.getElementById('termContent').children.length
+            - (document.getElementById('termOlder') ? 1 : 0);
           const before = rows();
           loadMore();
           handleMessage({type: 'pane_content', pane_id: 'wE:p2', content: 'one screen only'});
@@ -302,23 +304,85 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.assertTrue(got["exhausted"], "the clamp was not recorded as the dead end it is")
         self.assertFalse(got["more"])
 
-    def test_a_pane_that_only_ever_answers_with_one_screen_says_so(self):
-        """pi, vim and less draw on the alternate screen, and herdr's own help says alternate-screen
-        rows do not enter host scrollback -- so the pane really does hold one screen and the reader
-        should be told that instead of being left hunting for a control that will never appear."""
-        got = self.page.evaluate("""() => {
+    def older_ready(self, rows=39):
+        """A pane that answered with one screen: the clamp is proven, nothing older in the terminal."""
+        self.page.evaluate("""rows => {
           openTerminal('wE:p2');
-          acceptRead(39);
-          loadMore();
-          acceptRead(39);
-          userScrolledUp = true; renderMoreRow();
-          return {exhausted: paneExhausted,
-                  note: document.getElementById('termMoreNote').textContent,
-                  oneScreen: MORE_ONE_SCREEN, generic: MORE_EXHAUSTED};
+          acceptRead(rows);
+          loadMore(); acceptRead(rows);
+          renderMoreRow();
+          window.__sent = [];
+        }""", rows)
+
+    def test_a_one_screen_pane_offers_the_conversation_instead_of_a_dead_end(self):
+        """pi, vim and less keep no terminal scrollback, but the agent's transcript does have the
+        older text -- so the same control asks for that rather than saying there is nothing."""
+        self.older_ready()
+        self.assertEqual(self.page.eval_on_selector("#termMoreBtn", "e => e.textContent"),
+                         "Load older conversation")
+        self.assertEqual(self.page.eval_on_selector(
+            "#termMore", "e => getComputedStyle(e).display"), "flex")
+        self.page.evaluate("loadOlderConversation()")
+        (sent,) = [m for m in self.sent() if m["type"] == "get_history"]
+        self.assertEqual(sent["for"], "older")
+        self.assertEqual(sent["limit"], self.page.evaluate("OLDER_PAGE"))
+        self.assertNotIn("before", sent)
+
+    def test_the_older_conversation_sits_above_the_terminal_rows_and_survives_a_read(self):
+        """One scroller, not two: the block is the first child of #termContent, and the 3s
+        reconciler must count it as neither a line nor something to rewrite."""
+        self.older_ready()
+        self.page.evaluate("loadOlderConversation()")
+        self.assertTrue([m for m in self.sent() if m["type"] == "get_history"],
+                        "no page was asked for, so the block could not have grown")
+        self.page.evaluate("""() => {
+          handleMessage({type:'history', pane_id:'wE:p2', for:'older', total: 2, has_more: false,
+            messages: [{uuid:'a', role:'user', text:'first question', ts:''},
+                       {uuid:'b', role:'assistant', text:'first answer', ts:''}]});
         }""")
-        self.assertTrue(got["exhausted"])
-        self.assertEqual(got["note"], got["oneScreen"])
-        self.assertNotEqual(got["note"], got["generic"])
+        before = self.page.evaluate("""() => {
+          const el = document.getElementById('termContent');
+          return {first: el.firstElementChild && el.firstElementChild.id,
+                  text: document.getElementById('termOlder').textContent};
+        }""")
+        self.assertEqual(before["first"], "termOlder")
+        self.assertIn("first question", before["text"])
+
+        self.page.evaluate("""() => handleMessage({type:'pane_content', pane_id:'wE:p2',
+          content: Array.from({length: 41}, (_, i) => 'row ' + i).join(String.fromCharCode(10))})""")
+        after = self.page.evaluate("""() => {
+          const el = document.getElementById('termContent');
+          const box = document.getElementById('termOlder');
+          return {first: el.firstElementChild && el.firstElementChild.id,
+                  rows: el.children.length - (box ? 1 : 0),
+                  text: box ? box.textContent : ''};
+        }""")
+        self.assertEqual(after["first"], "termOlder", "the read replaced the block")
+        self.assertEqual(after["rows"], 41, "the block was counted as a line of output")
+        self.assertIn("first answer", after["text"])
+
+    def test_the_older_conversation_stops_at_its_cap(self):
+        """Bounded memory: five pages, then the block says so instead of fetching a sixth."""
+        self.older_ready()
+        got = self.page.evaluate("""() => {
+          const turns = n => Array.from({length: n},
+            (_, i) => ({uuid: 't' + i, role: 'user', text: 'x', ts: ''}));
+          // Under the cap a tap really does fetch, so the cap is what stops the last one.
+          older_.turns = turns(OLDER_MAX_TURNS - OLDER_PAGE);
+          older_.hasMore = true; older_.loading = false;
+          window.__sent = [];
+          loadOlderConversation();
+          const under = window.__sent.filter(m => m.type === 'get_history').length;
+          older_.loading = false;
+          older_.turns = turns(OLDER_MAX_TURNS);
+          window.__sent = [];
+          loadOlderConversation();
+          return {cap: OLDER_MAX_TURNS, under: under,
+                  atCap: window.__sent.filter(m => m.type === 'get_history').length};
+        }""")
+        self.assertEqual(got["cap"], 1000)
+        self.assertEqual(got["under"], 1, "a tap under the cap fetched nothing")
+        self.assertEqual(got["atCap"], 0, "a page was fetched past the cap")
 
     def test_a_read_that_returns_nothing_new_is_what_declares_the_dead_end(self):
         """The only honest "nothing older": the bigger read came back with nothing more."""

@@ -131,15 +131,22 @@ function mirrorDropCaretIn(node) {
 function mirrorPatch(el, content) {
   if (el.__mirror === content) return false;
   const want = mirrorLineNodes(content);
-  const lines = [...el.children];
+  // The older-conversation block is the one thing inside this scroller that is NOT output: it is
+  // built by renderOlder() and paged by the reader, and the reconciler below must neither count it
+  // as a line nor rewrite it. Skipping it is cheaper and safer than giving the phone a second
+  // scroller to drag.
+  const kept = el.firstElementChild && el.firstElementChild.id === 'termOlder'
+    ? el.firstElementChild : null;
+  const lines = [...el.children].slice(kept ? 1 : 0);
   // n spans with the n-1 newlines between them is the structure this function builds. Anything else
   // -- the initial "Loading…", a search rewrite, a pane opened before any of this ran -- is built
   // from scratch rather than reconciled against.
-  if (el.__mirror == null || !lines.length || el.childNodes.length !== 2 * lines.length - 1) {
+  if (el.__mirror == null || !lines.length || el.childNodes.length - (kept ? 1 : 0)
+      !== 2 * lines.length - 1) {
     el.__mirror = content;
     const flat = [];
     want.forEach((node, i) => { if (i) flat.push(document.createTextNode('\n')); flat.push(node); });
-    el.replaceChildren(...flat);
+    el.replaceChildren(...(kept ? [kept, ...flat] : flat));
     return true;
   }
   el.__mirror = content;
@@ -184,7 +191,7 @@ function mirrorTick() {
 function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
-  activePane = null; clearInterval(refreshInterval); markOpenCard();
+  activePane = null; clearInterval(refreshInterval); markOpenCard(); resetOlder();
   renderMoreRow();
   document.getElementById('terminalView').classList.remove('active');
   document.getElementById('agentListView').style.display = '';
@@ -325,25 +332,112 @@ function loadMore() {
 // The note is only shown once the reader has scrolled up -- that is the moment they are asking for
 // history -- while the button is shown wherever a bigger read is still possible. It is a BUTTON
 // and never a tick: a 1000-row read on an alt-screen agent pane is the relay's expensive path.
+// What a pane that only ever answers with one screen really means: a full-screen app (pi, vim,
+// less) draws on the alternate screen and those rows never enter the terminal's scrollback. The
+// older text does exist -- in the agent's own transcript -- so the same scroller pages it in above
+// the terminal rows instead of dead-ending. One scroller, no second page to switch to.
+const OLDER_PAGE = 200;        // the relay's own DEFAULT_LIMIT; one tap per page
+const OLDER_MAX_TURNS = 1000;  // five pages, then stop: bounded memory, nothing ever dropped
+let older_ = { turns: [], total: 0, hasMore: false, loading: false, unavailable: null };
+
+function resetOlder() {
+  older_ = { turns: [], total: 0, hasMore: false, loading: false, unavailable: null };
+  const box = document.getElementById('termOlder');
+  if (box) box.remove();
+}
+// Offered only where the terminal has nothing to give: a pane with real scrollback keeps paging it.
+function olderOffered() {
+  return !!activePane && paneExhausted && paneRows <= ONE_SCREEN_ROWS;
+}
+function olderBox() {
+  const el = document.getElementById('termContent');
+  let box = document.getElementById('termOlder');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'term-older';
+    box.id = 'termOlder';
+    el.insertBefore(box, el.firstChild);
+  }
+  return box;
+}
+function loadOlderConversation() {
+  if (!olderOffered() || older_.loading) return;
+  if (older_.turns.length && (!older_.hasMore || older_.turns.length >= OLDER_MAX_TURNS)) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  older_.loading = true;
+  renderOlder();
+  ws.send(JSON.stringify({
+    type: 'get_history', pane_id: activePane, limit: OLDER_PAGE, include_tools: true,
+    for: 'older', ...(older_.turns.length ? { before: older_.turns[0].uuid } : {}),
+  }));
+}
+function receiveOlder(msg) {
+  older_.loading = false;
+  older_.unavailable = msg.unavailable || null;
+  older_.total = msg.total || 0;
+  older_.hasMore = !!msg.has_more;
+  const incoming = (msg.messages || []).filter(Boolean);
+  const held = new Set(older_.turns.map(t => t.uuid));
+  older_.turns = incoming.filter(t => !held.has(t.uuid)).concat(older_.turns);
+  if (older_.turns.length > OLDER_MAX_TURNS) older_.turns = older_.turns.slice(0, OLDER_MAX_TURNS);
+  renderOlder();
+}
+function renderOlder() {
+  const el = document.getElementById('termContent');
+  if (!el) return;
+  const box = olderBox();
+  // The block grows UPWARD, so hold the reader's place by the height it added -- the same anchoring
+  // the history panel uses when it prepends a page.
+  const height = el.scrollHeight, top = el.scrollTop;
+  const frag = document.createDocumentFragment();
+  const head = document.createElement('div');
+  head.className = 'term-older-head';
+  head.textContent = 'Older conversation · from the agent\'s transcript';
+  frag.appendChild(head);
+  if (older_.unavailable) {
+    frag.appendChild(histEdge(HISTORY_UNAVAILABLE[older_.unavailable]
+      || 'Conversation history is unavailable.'));
+  } else if (older_.loading) {
+    frag.appendChild(histEdge('Loading older…'));
+  } else if (!older_.turns.length) {
+    frag.appendChild(histEdge('No transcript was found for this pane.'));
+  }
+  // Oldest first, the newest of the block nearest the terminal rows -- so scrolling up runs
+  // backwards through the conversation the same way the terminal itself runs backwards.
+  older_.turns.forEach(turn => frag.appendChild(historyTurnNode(turn)));
+  if (older_.turns.length >= OLDER_MAX_TURNS) frag.appendChild(histEdge('This is as far back as the page keeps.'));
+  else if (older_.turns.length && !older_.hasMore && !older_.loading) {
+    frag.appendChild(histEdge('Start of the conversation.'));
+  }
+  box.replaceChildren(frag);
+  el.scrollTop = top + (el.scrollHeight - height);
+}
+
 const MORE_EXHAUSTED = 'Nothing older is kept.';
-// A pane that answered with one screen is not the same news as one that answered with four hundred
-// rows and then stopped: the first is a full-screen app (pi, vim, less) whose older output never
-// entered the terminal's scrollback at all, which is herdr's documented behaviour for the alternate
-// screen, and the reader can stop looking for a control that will never appear.
-const MORE_ONE_SCREEN = 'One screen only: a full-screen app keeps its own history, not the terminal.';
+// A pane that answered with one screen is a full-screen app (pi, vim, less): herdr's documented
+// behaviour is that alternate-screen rows never enter the terminal's scrollback. Those panes get a
+// control that pages their transcript in instead of a message, so this line is only the threshold
+// that tells the two cases apart.
 const ONE_SCREEN_ROWS = 60;
 function renderMoreRow() {
   const row = document.getElementById('termMore');
   if (!row) return;
   const more = !!activePane && canLoadMore();
+  // Where the terminal has nothing older to give, the same control asks for the older conversation
+  // instead: one button, and its label says which thing it fetches.
+  const conversation = !more && olderOffered();
   // Only a read that came back empty may say the history ends here. The old second message -- "this
   // pane keeps no scrollback", taken from a ring field that reads 0 on panes holding hundreds of
   // rows -- told the reader a lie and then hid the button that would have proved it.
-  const note = !more && activePane && userScrolledUp && paneExhausted
-    ? (paneRows <= ONE_SCREEN_ROWS ? MORE_ONE_SCREEN : MORE_EXHAUSTED) : '';
-  document.getElementById('termMoreBtn').style.display = more ? '' : 'none';
+  // A pane that has a transcript to offer says so with a button, not with this line.
+  const note = !more && !conversation && activePane && userScrolledUp && paneExhausted
+    ? MORE_EXHAUSTED : '';
+  const btn = document.getElementById('termMoreBtn');
+  btn.textContent = conversation ? 'Load older conversation' : 'Load older';
+  btn.onclick = conversation ? loadOlderConversation : loadMore;
+  btn.style.display = (more || conversation) ? '' : 'none';
   document.getElementById('termMoreNote').textContent = note;
-  row.style.display = (more || note) ? '' : 'none';
+  row.style.display = (more || conversation || note) ? '' : 'none';
 }
 
 // Every toggle in the session view says whether its panel is open through `aria-pressed`, and the

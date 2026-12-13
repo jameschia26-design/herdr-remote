@@ -215,7 +215,11 @@ document.getElementById('termContent').addEventListener('scroll', function() {
   mirrorScrollTop = el.scrollTop;
   // The explicit control is the affordance; this auto-load is the gesture that still works if the
   // reader never finds it. Both end in the same read.
-  if (moved && el.scrollTop === 0 && el.scrollHeight > el.clientHeight) loadMore();
+  if (moved && el.scrollTop === 0 && el.scrollHeight > el.clientHeight) {
+    // One gesture, two sources: a pane with terminal scrollback pages it, and a full-screen app
+    // (which keeps none) pages its conversation into the same box.
+    if (olderOffered()) loadOlderConversation(); else loadMore();
+  }
   renderMoreRow();
 });
 document.getElementById('historyContent').addEventListener('scroll', function() {

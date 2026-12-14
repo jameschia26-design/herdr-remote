@@ -90,7 +90,7 @@ SEED = (
 ) % json.dumps(RELAY)
 
 
-def _agent(pane_id, status="blocked"):
+def _agent(pane_id, status="blocked", host="local"):
     return {
         "pane_id": pane_id,
         "agent": "claude",
@@ -99,7 +99,7 @@ def _agent(pane_id, status="blocked"):
         "project": "herdr-remote",
         "status": status,
         "cwd": "/tmp/herdr-remote",
-        "host": "local",
+        "host": host,
         "workspace_id": "w1",
         "tab_id": "w1:t1",
     }
@@ -135,6 +135,13 @@ class WebPushLinkTests(unittest.TestCase):
             " ? activePane : null"
         )
 
+    def here(self):
+        """The pane in front as (host, pane_id), or None on the list."""
+        return self.page.evaluate(
+            "() => document.getElementById('terminalView').classList.contains('active')"
+            " ? [activePaneHost, activePane] : null"
+        )
+
     # --- no window open: the service worker opens /?pane=<id> ---
 
     def test_a_pane_link_opens_that_session_on_the_first_snapshot(self):
@@ -160,6 +167,29 @@ class WebPushLinkTests(unittest.TestCase):
         self.open_page("?pane=w1%3Ap2")
         self.send(_snapshot(_agent("w1:p1")))
         self.send(_snapshot(_agent("w1:p1"), _agent("w1:p2")))
+        self.assertIsNone(self.open_pane())
+
+    # --- a link written before the host field: /?pane=<id>, no &host ---
+
+    def test_a_bare_link_resolves_to_the_one_host_holding_that_pane(self):
+        """Every push carries &host now, but the notifications already in a phone's shade do not.
+
+        A bare id reads as this machine's, so a pane that only a remote host lists was never
+        opened. It names exactly one host here, and that is the pane the reader tapped.
+        """
+        self.open_page("?pane=w5%3Ap1")
+        self.send(_snapshot(_agent("w1:p1"), _agent("w5:p1", host="pc25")))
+        self.assertEqual(self.here(), ["pc25", "w5:p1"])
+
+    def test_a_bare_link_that_two_hosts_carry_opens_nothing(self):
+        self.open_page("?pane=w5%3Ap1")
+        self.send(_snapshot(_agent("w5:p1", host="pc25"), _agent("w5:p1", host="build-box")))
+        self.assertIsNone(self.open_pane())
+
+    def test_a_link_that_names_its_host_is_not_resolved_elsewhere(self):
+        """An explicit host means that host: a pane that closed there must not open its namesake."""
+        self.open_page("?pane=w5%3Ap1&host=pc25")
+        self.send(_snapshot(_agent("w5:p1")))
         self.assertIsNone(self.open_pane())
 
     # --- a window open: the service worker posts {type: "navigate", url} ---

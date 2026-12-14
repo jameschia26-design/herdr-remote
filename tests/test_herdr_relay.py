@@ -291,6 +291,70 @@ class RelayHostHealthTests(unittest.TestCase):
             self.assertNotIn("pc25", relay.host_retry_at)
 
 
+class RelayUnreadHostTests(unittest.TestCase):
+    """A host the poll could not read must not be read as a host with no panes.
+
+    Found on a two-host tailnet: one failed SSH came back as an empty listing, the stale sweep took
+    that as "every pane on that machine is gone", and every card there vanished and returned on the
+    next good poll -- losing its activity and its block fingerprints, and, while it was missing,
+    flipping its pane ids between unique and ambiguous (which is what a bare id is resolved against).
+    """
+
+    PANE = {"pane_id": "w1:p1", "agent": "claude", "cwd": "/home/j/p/herdr-remote",
+            "workspace_id": "w1", "tab_id": "w1:t1", "agent_status": "working"}
+
+    @staticmethod
+    def replied(panes):
+        return subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({"result": {"panes": panes}}), stderr="")
+
+    @staticmethod
+    def failed():
+        return subprocess.CompletedProcess([], 1, stdout="", stderr="ssh: connect timed out")
+
+    def poll(self, relay, remote_result):
+        """One poll: the listing, then the maps, the way _poll_once calls them.
+
+        The local host answers with no panes throughout, so only the remote's keys are in question.
+        """
+        def reply(*args, remote=None):
+            return remote_result if remote else self.replied([])
+        with mock.patch.object(relay, "run_herdr_result", side_effect=reply) as run, \
+             mock.patch.object(relay, "run_herdr", return_value=""):
+            listing = relay.get_all_panes()
+            relay.update_pane_maps(listing[0], listing[1],
+                                   unknown_hosts=relay.listing_unknown_hosts(listing))
+        return run
+
+    def test_a_skipped_or_failed_read_does_not_evict_that_hosts_panes(self):
+        with loaded_relay() as relay:
+            relay.REMOTES = ["pc25"]
+            key = relay.pane_key("pc25", "w1:p1")
+
+            self.poll(relay, self.replied([self.PANE]))
+            self.assertEqual(relay.known_panes, {key})
+            self.assertIn(key, relay.agent_cache)
+
+            # One failed SSH. The host said nothing about its panes, so none of them are gone.
+            self.poll(relay, self.failed())
+            self.assertIn(key, relay.known_panes)
+            self.assertIn(key, relay.agent_cache)
+
+            # And the poll inside the backoff window does not even ask that host: still no opinion,
+            # so the panes it never mentioned stay.
+            run = self.poll(relay, self.replied([self.PANE]))
+            self.assertEqual([call.kwargs.get("remote") for call in run.call_args_list], [None])
+            self.assertIn(key, relay.known_panes)
+            self.assertIn(key, relay.agent_cache)
+
+            # A host that answers with an empty list HAS said its panes are gone. The upload sweep
+            # reads exactly that, so the empty answer must still evict.
+            relay.host_retry_at.pop("pc25", None)
+            self.poll(relay, self.replied([]))
+            self.assertNotIn(key, relay.known_panes)
+            self.assertNotIn(key, relay.agent_cache)
+
+
 class _Clock:
     """A hand-cranked wall clock. The ledger's whole meaning is `active_at > seen_at`, so a test of
     it that races the real clock would be a test of the clock's resolution."""
@@ -4179,6 +4243,27 @@ class RelaySpacesTests(unittest.TestCase):
 
             _, calls = self._run(relay, {"type": "focus", "workspace_id": "w2"})
             self.assertEqual(calls, [("workspace", "focus", "w2")])
+
+    def test_focus_of_a_remote_pane_moves_that_host(self):
+        """The shape the client sends for a remote agent, end to end: bare pane id plus the host."""
+        with loaded_relay() as relay:
+            self._relay_with_hierarchy(relay)
+            key = relay.pane_key("build-box", "w5:p1")
+            relay.known_panes.add(key)
+            relay.pane_remote_map[key] = "build-box"
+            ws = _FakeWebSocket([json.dumps(
+                {"type": "focus", "pane_id": "w5:p1", "host": "build-box"})])
+            completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "run_herdr_result", return_value=completed) as run:
+                asyncio.run(relay.handle_client(ws))
+            # The bare id is what herdr on that machine knows; the host is which machine to ask.
+            self.assertEqual([call.args for call in run.call_args_list],
+                             [("agent", "focus", "w5:p1")])
+            self.assertEqual([call.kwargs.get("remote") for call in run.call_args_list],
+                             ["build-box"])
+            self.assertEqual(json.loads(ws.sent[-1]),
+                             {"type": "command_result", "command": "focus", "ok": True})
 
     def test_focus_refuses_ids_it_has_never_seen(self):
         with loaded_relay() as relay:

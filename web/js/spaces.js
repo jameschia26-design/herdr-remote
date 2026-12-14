@@ -435,9 +435,17 @@ function createTab() {
 function focusItem() {
   if (!contextTarget || !ws) return;
   const {type, id} = contextTarget;
-  const {host, id: bare} = type === 'agent' ? {host: '', id} : splitKey(id);
-  const field = type === 'agent' ? 'pane_id' : type === 'tab' ? 'tab_id' : 'workspace_id';
-  ws.send(JSON.stringify({type: 'focus', [field]: bare, ...(host ? {host} : {})}));
+  // An agent is addressed like every other pane message: the bare pane id plus the host it is on,
+  // which is sent only when that host is not this machine (`paneFields`). `id` here is the
+  // host-qualified key, so both come out of it -- the old code sent the key itself as a pane_id and
+  // dropped the host, so `agent focus` was refused as unknown for every agent, on either machine.
+  if (type === 'agent') {
+    ws.send(JSON.stringify({type: 'focus', ...paneFields(id)}));
+  } else {
+    const {host, id: bare} = splitKey(id);
+    const field = type === 'tab' ? 'tab_id' : 'workspace_id';
+    ws.send(JSON.stringify({type: 'focus', [field]: bare, ...(host ? {host} : {})}));
+  }
   if (window.cue) cue('toggle');
   hideContextMenu();
 }

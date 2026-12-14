@@ -1290,5 +1290,50 @@ class WebStripScrollTests(unittest.TestCase):
                         "the pane you switched to was left off screen")
 
 
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+@unittest.skipIf(_chrome() is None, "no chromium build available")
+class WebFocusTests(unittest.TestCase):
+    """"Focus in herdr" is a pane-targeted message like any other, so it carries the host.
+
+    It did not. focusItem sent the host-qualified key itself as `pane_id` and dropped the host, and
+    the relay resolves a pane id through pane_key(), so `agent focus` was refused as unknown for
+    every agent -- on this machine as well as on a remote one. The wire shape is what this pins.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = _shared["browser"].new_page(viewport=PHONE)
+        cls.page.goto(PAGE)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.page.close()
+
+    def focus(self, kind, key):
+        """The messages a long-pressed item of `kind` puts on the wire."""
+        self.page.evaluate("""t => {
+          window.__sent = [];
+          ws = {send: d => window.__sent.push(JSON.parse(d))};
+          contextTarget = {type: t.kind, id: t.key, name: 'x'};
+          focusItem();
+        }""", {"kind": kind, "key": key})
+        return self.page.evaluate("() => window.__sent")
+
+    def test_a_remote_agent_is_focused_on_its_own_host(self):
+        self.assertEqual(self.focus('agent', 'pc25|w5:p1'),
+                         [{"type": "focus", "pane_id": "w5:p1", "host": "pc25"}])
+
+    def test_a_local_agent_names_no_host(self):
+        """Absent already means this machine, so a local pane's message stays what it was."""
+        self.assertEqual(self.focus('agent', 'local|w1:p1'),
+                         [{"type": "focus", "pane_id": "w1:p1"}])
+
+    def test_a_tab_and_a_space_still_address_their_own_kind(self):
+        self.assertEqual(self.focus('tab', 'pc25|w1:t2'),
+                         [{"type": "focus", "tab_id": "w1:t2", "host": "pc25"}])
+        self.assertEqual(self.focus('workspace', 'local|w1'),
+                         [{"type": "focus", "workspace_id": "w1", "host": "local"}])
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -1622,6 +1622,27 @@ class PaneRead:
         self.detail = ""
 
 
+class PaneListing(tuple):
+    """`(agents, shells)` for one poll, plus the hosts that gave no opinion on it.
+
+    A tuple, so every `agents, shells = get_all_panes()` reader -- and every test that mocks the
+    call with a plain pair -- keeps working; the verdict rides along as an attribute instead of a
+    third element. `unknown_hosts` names the hosts whose read was skipped by the retry backoff
+    (ok None) or failed (ok False): their panes are not known to be gone, and the stale sweep in
+    update_pane_maps must not treat them as such.
+    """
+
+    def __new__(cls, agents, shells, unknown_hosts=()):
+        listing = super().__new__(cls, (agents, shells))
+        listing.unknown_hosts = frozenset(unknown_hosts)
+        return listing
+
+
+def listing_unknown_hosts(listing):
+    """The hosts a `get_all_panes` result had no read from. Empty for a bare (agents, shells)."""
+    return getattr(listing, "unknown_hosts", ())
+
+
 def register_pane_read(read):
     """Record what a pure read says about its host: answered, under which session, with which refs.
 
@@ -1757,7 +1778,7 @@ def read_panes_from_host(remote=None):
             "order": order,
             # Whether this pane names a transcript at all -- the client's cue for offering a
             # history view. The ref itself goes to update_pane_maps, which is the only writer of
-            # pane_session_map and strips this key before the record is broadcast.
+            # pane_session_map from a listing, and strips this key before the record is broadcast.
             "has_session": session is not None,
             "_session_ref": session,
         })
@@ -1893,7 +1914,9 @@ def get_all_panes():
         register_pane_read(read)
         agents.extend(read.agents)
         shells.extend(read.shells)
-    return agents, shells
+    # A host that was skipped or failed is unknown, not empty: it is carried out so the stale
+    # sweep can leave its panes alone rather than sweep them all as gone.
+    return PaneListing(agents, shells, {read.host for read in reads if read.ok is not True})
 
 
 def get_all_agents():
@@ -1926,16 +1949,22 @@ def get_sessions(remote=None):
     return sessions
 
 
-def update_pane_maps(agents, shells=()):
+def update_pane_maps(agents, shells=(), unknown_hosts=()):
     """Register what the poll just saw, and forget what it didn't.
 
     `shells` defaults to empty so a caller that only has agents cannot accidentally evict every
     shell pane through the stale sweep below -- passing nothing means "no opinion", not "there
     are none". Callers that list both pass both.
 
-    The ONLY writer of the pane-keyed maps: a listing cannot touch them (see read_panes_from_host),
-    so a stale read has nothing to write and everything here runs behind the poll's generation
-    check. Every key comes from pane_key(), which is what keeps one host's `w1:p2` off the other's.
+    `unknown_hosts` are the hosts this poll got no answer from (see PaneListing): the stale sweep
+    leaves their panes alone, because a skipped or failed read says nothing about what exists.
+    Defaults to empty, so a caller with no listing verdict sweeps exactly as it always did.
+
+    The only writer from the listing path: a listing cannot touch the pane-keyed maps (see
+    read_panes_from_host), so a stale read has nothing to write and everything here runs behind the
+    poll's generation check. Other paths write them too -- rebroadcast_blocked, _poll_once,
+    event_push -- and every one of those writes is keyed by pane_key(), which is what keeps one
+    host's `w1:p2` off the other's.
     """
     current_keys = {pane_key(a.get("host"), a["pane_id"]) for a in agents}
     if shells:
@@ -1990,7 +2019,13 @@ def update_pane_maps(agents, shells=()):
         activity_ensure(pane.get("host", "local"), pane_id)
     activity_note_statuses(agents)
 
-    stale = known_panes - current_keys
+    # A host that gave no opinion this poll -- its read skipped by the retry backoff, or failed --
+    # must not have its panes swept as gone. It used to: one failed SSH produced an empty listing
+    # for that host, so every card on that machine vanished and came back, losing its activity and
+    # its block fingerprints, and flipping its pane ids between unique and ambiguous. A host that
+    # really answered with an empty list still evicts (the upload sweep depends on that).
+    unknown = set(unknown_hosts)
+    stale = {key for key in known_panes - current_keys if key[0] not in unknown}
     if stale:
         known_panes.difference_update(stale)
         for key in stale:
@@ -3269,7 +3304,8 @@ async def rebroadcast_blocked(pane_id, host="local", remote=None):
 
 async def send_current_snapshot(ws):
     await ws.send(json.dumps(await asyncio.to_thread(sessions_message)))
-    agents, shells = await asyncio.to_thread(get_all_panes)
+    listing = await asyncio.to_thread(get_all_panes)
+    agents, shells = listing
     # A pane the poll has already found to be sitting on a question (see probe_idle_questions)
     # is promoted here too, from the flag rather than by reading again. Without this a client
     # gets the raw herdr status on connect -- `done` for the very pane that is waiting on it --
@@ -3277,7 +3313,7 @@ async def send_current_snapshot(ws):
     for a in agents:
         if question_panes.get((a.get("host", "local"), a["pane_id"])):
             a["status"] = "blocked"
-    update_pane_maps(agents, shells)
+    update_pane_maps(agents, shells, unknown_hosts=listing_unknown_hosts(listing))
     # Force the hierarchy read: a client that just connected has no chip strip at all, and
     # waiting out the slow cadence would show it agents filed under ids for a few seconds.
     spaces = await asyncio.to_thread(refresh_spaces, force=True)
@@ -3441,7 +3477,8 @@ async def _poll_once():
             if gen != POLL_GENERATION:
                 return
             _upload_spool_cleared = True
-        agents, shells = await asyncio.to_thread(get_all_panes)
+        listing = await asyncio.to_thread(get_all_panes)
+        agents, shells = listing
         # Before update_pane_maps and before the snapshot, so the activity ledger, the clients and
         # the blocked branch below all see one status for the pane rather than three.
         probed = await asyncio.to_thread(probe_idle_questions, agents)
@@ -3454,7 +3491,7 @@ async def _poll_once():
         for a in agents:
             if (a.get("host", "local"), a["pane_id"]) in probed:
                 a["status"] = "blocked"
-        update_pane_maps(agents, shells)
+        update_pane_maps(agents, shells, unknown_hosts=listing_unknown_hosts(listing))
         # Always broadcast (even empty list) so clients stay in sync
         spaces = await asyncio.to_thread(refresh_spaces)
         if gen != POLL_GENERATION:
@@ -3575,7 +3612,8 @@ async def event_push():
         event_remote = pane_remote_map.get(key)
 
         if pane_id and event.get("type") == "agent_event":
-            agents, shells = await asyncio.to_thread(get_all_panes)
+            listing = await asyncio.to_thread(get_all_panes)
+            agents, shells = listing
             if status == "blocked" and not any(
                 pane_key(agent.get("host"), agent["pane_id"]) == key for agent in agents
             ):
@@ -3588,7 +3626,7 @@ async def event_push():
                     "host": host,
                     "remote": event_remote,
                 })
-            update_pane_maps(agents, shells)
+            update_pane_maps(agents, shells, unknown_hosts=listing_unknown_hosts(listing))
             await broadcast({"type": "agents", "agents": agents, "panes": shells})
             if gen != POLL_GENERATION:
                 continue        # a switch landed; this event is stale

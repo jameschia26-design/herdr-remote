@@ -95,21 +95,41 @@ async function togglePush() {
 // reader out of the session they opened next.
 // The link names the host too now (`?pane=<id>&host=<host>`), because the pane behind a
 // notification can be on a machine other than this one and `w1:p2` exists on both. A link without
-// one is this machine's, which is what every link written before the host field says.
-let pendingPane = pushLinkTarget(new URLSearchParams(location.search));
+// one is resolved against the panes that carry the id: see resolvePendingPane.
+let pendingPane = null;
+// Whether the link that set `pendingPane` named no host, which is every link written before the
+// field existed. Only those are resolved across hosts; a link that named its host means it.
+let pendingPaneBare = false;
 let herdSnapshotSeen = false;
 
 function pushLinkTarget(params) {
   const id = params.get('pane');
-  return id ? paneKey(params.get('host'), id) : null;
+  if (!id) return null;
+  pendingPaneBare = !params.get('host');
+  return paneKey(params.get('host'), id);
+}
+
+// Which pane a link that named no host is for.
+//
+// An old link's bare id reads as this machine's, and this machine may well not have it: the pane
+// behind a push can be on any host the relay polls. So a bare id this machine has no pane for is
+// looked up in the panes that do carry it -- exactly one host answers, and that pane opens. Two
+// hosts carrying it is not a guess worth making, so nothing opens and nothing is said about it.
+function resolvePendingPane(key) {
+  if (!key) return null;
+  if (paneById(key)) return key;
+  if (!pendingPaneBare) return null;
+  const {id} = splitKey(key);
+  const carries = agents.concat(shellPanes).filter(p => p.pane_id === id);
+  return carries.length === 1 ? paneKey(paneHost(carries[0]), id) : null;
 }
 
 function openPendingPane() {
   herdSnapshotSeen = true;
-  const key = pendingPane;
+  const target = resolvePendingPane(pendingPane);
   pendingPane = null;
-  const {host, id} = splitKey(key || '');
-  if (key && paneById(key)) openTerminal(paneKey(host, id));
+  pendingPaneBare = false;
+  if (target) openTerminal(target);
 }
 
 function followPushLink(url) {
@@ -119,6 +139,8 @@ function followPushLink(url) {
   pendingPane = key;
   if (herdSnapshotSeen) openPendingPane();
 }
+
+pendingPane = pushLinkTarget(new URLSearchParams(location.search));
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e) => {

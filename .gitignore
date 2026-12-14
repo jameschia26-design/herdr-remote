@@ -9,3 +9,8 @@ __pycache__/
 .swiftpm/
 .venv/
 .wrangler/
+
+# Pi Herdr Orchestration runtime state
+.worktrees/
+.codegraph/
+.atl/

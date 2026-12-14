@@ -4172,6 +4172,46 @@ class RelayShellPaneTests(unittest.TestCase):
             read_pane.assert_not_called()
             self.assertTrue(json.loads(ws.sent[-1])["ok"])
 
+    def test_a_shell_pane_that_becomes_an_agent_stops_routing_as_a_shell(self):
+        """Open a new tab, type pi in its shell, let it block on an approval.
+
+        The pane keeps its id, so the stale sweep never forgets it and the shell record used to
+        survive. The respond handler then took the shell branch and typed the answer into the menu
+        as raw text plus Enter, skipping the prompt_id guard the agent branch applies.
+        """
+        with loaded_relay(shell_panes="1") as relay:
+            relay.update_pane_maps([], [_pane("w1:p2")])
+            self.assertIn("w1:p2", relay.shell_pane_map)
+
+            relay.update_pane_maps([_pane("w1:p2", status="blocked")], [])
+            self.assertNotIn("w1:p2", relay.shell_pane_map)
+            self.assertIn("w1:p2", relay.agent_cache)
+
+            ws = _FakeWebSocket([json.dumps(
+                {"type": "respond", "pane_id": "w1:p2", "text": "1", "prompt_id": "stale"})])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "read_pane", return_value="Approve this tool?") as read_pane, \
+                 mock.patch.object(relay, "_mutate_herdr") as mutate:
+                asyncio.run(relay.handle_client(ws))
+            # The agent branch ran -- the screen was read -- and the stale id was refused rather
+            # than run as a command.
+            read_pane.assert_called_once()
+            mutate.assert_not_called()
+            self.assertIn("prompt changed", json.loads(ws.sent[-1])["message"])
+
+    def test_reset_forgets_shell_records_from_the_previous_session(self):
+        """w1:p2 exists in every session, so a shell record left behind by a switch would make the
+        new session's same-named agent answer with raw text plus Enter."""
+        with loaded_relay(shell_panes="1") as relay:
+            relay.update_pane_maps([], [_pane("w1:p2")])
+            self.assertIn("w1:p2", relay.shell_pane_map)
+
+            relay.reset_pane_state()
+
+            self.assertEqual(relay.shell_pane_map, {})
+            relay.update_pane_maps([_pane("w1:p2", status="blocked")], [])
+            self.assertNotIn("w1:p2", relay.shell_pane_map)
+
     def test_free_text_is_still_refused_on_an_agent_pane(self):
         """The shell branch must not have opened the agent one."""
         with loaded_relay(shell_panes="1") as relay:

@@ -1831,6 +1831,12 @@ def update_pane_maps(agents, shells=()):
         pane_remote_map[pane_id] = agent.get("remote")
         known_panes.add(pane_id)
         agent_cache[pane_id] = agent
+        # A pane can be a shell and later an agent: `pi` typed into a new tab's shell is exactly
+        # that. The stale sweep below cannot catch it, because the pane is still in
+        # current_pane_ids -- so the respond handler would take the shell branch and skip the
+        # prompt_id guard, typing an approval answer into the menu as raw text plus Enter instead
+        # of answering it. Evict on sight of the harness, not on disappearance.
+        shell_pane_map.pop(pane_id, None)
         activity_ensure(agent.get("host", "local"), pane_id)
     for pane in shells:
         pane_id = pane["pane_id"]
@@ -1883,6 +1889,9 @@ def reset_pane_state():
     known_panes.clear()
     agent_cache.clear()
     pane_remote_map.clear()
+    # pane_id is session-local, so a shell record from the old session would otherwise make a
+    # same-named pane in the new one route as a shell: raw text plus Enter, no question guard.
+    shell_pane_map.clear()
     last_statuses.clear()
     last_blocked_prompts.clear()
     _session_list_cache.clear()

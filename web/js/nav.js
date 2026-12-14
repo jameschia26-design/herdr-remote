@@ -127,7 +127,7 @@ function pressCtrl(label) {
   const preset = CTRL_PRESETS.find(p => p.label === label);
   if (!preset) return;
   // If composing (queue has items), just stage it
-  if (keyQueue.length > 0) { keyQueue.push(...preset.keys); renderKeyQueue(); return; }
+  if (keyQueue.length > 0) { keyQueue.push(...preset.keys); armedMod = null; renderMods(); renderKeyQueue(); return; }
   // Two-tap confirm for danger keys
   if (preset.danger && ctrlConfirm !== label) {
     ctrlConfirm = label;
@@ -142,7 +142,11 @@ function pressCtrl(label) {
     return;
   }
   ctrlConfirm = null;
+  // A preset carries its own modifier, so a completed tap must not leave the pad's Ctrl or Shift
+  // armed for whatever key comes next -- that silently turned the next key into ctrl+<key>.
+  armedMod = null;
   sendKeys(preset.keys);
+  renderMods();
 }
 
 function toggleArrows(){}

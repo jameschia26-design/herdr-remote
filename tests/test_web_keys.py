@@ -290,6 +290,28 @@ class WebKeyPadTests(unittest.TestCase):
             self.sent(),
             [{"type": "send_keys", "pane_id": "w0:p1", "keys": ["ctrl+End"]}])
 
+    def test_tapping_the_jump_key_disarms_the_ctrl_it_was_tapped_under(self):
+        """Ctrl stayed lit after End, so the next key silently became ctrl+<key>."""
+        self.page.evaluate("() => { window.__sent = []; armMod('ctrl'); }")
+        self.assertTrue(self.page.evaluate(
+            "() => document.getElementById('modCtrl').classList.contains('armed')"))
+        self.page.evaluate("() => document.getElementById('jumpEndBtn').click()")
+        self.assertEqual(
+            self.sent(),
+            [{"type": "send_keys", "pane_id": "w0:p1", "keys": ["ctrl+End"]}])
+        self.assertIsNone(self.page.evaluate("() => armedMod"))
+        self.assertFalse(self.page.evaluate(
+            "() => document.getElementById('modCtrl').classList.contains('armed')"))
+
+    def test_a_preset_staged_into_the_queue_still_disarms_the_modifier(self):
+        """Queue behaviour is unchanged: it stages, and only the modifier is dropped."""
+        self.page.evaluate(
+            "() => { window.__sent = []; armMod('ctrl'); fireKey('a'); armMod('ctrl'); }")
+        self.page.evaluate("() => document.getElementById('jumpEndBtn').click()")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.page.evaluate("() => keyQueue"), ["ctrl+a", "ctrl+End"])
+        self.assertIsNone(self.page.evaluate("() => armedMod"))
+
     def test_ctrl_home_and_ctrl_end_are_offered_as_presets(self):
         labels = self.page.evaluate("() => CTRL_PRESETS.map(p => p.label)")
         self.assertIn("Ctrl Home", labels)

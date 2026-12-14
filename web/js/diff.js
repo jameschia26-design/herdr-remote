@@ -45,7 +45,8 @@ function handleMessage(msg) {
     // relay re-broadcasts the pane's real state straight after, and that rebuild is what draws
     // this; nothing here needs to touch the DOM.
     if (msg.scope === 'question_toggle' || msg.scope === 'question_submit') {
-      questionError = {pane_id: msg.pane_id, option: msg.option || '', message: msg.message || '', at: Date.now()};
+      questionError = {pane_id: msg.pane_id, host: msg.host || 'local',
+                       option: msg.option || '', message: msg.message || '', at: Date.now()};
     }
     switchingSession = false;
     render();
@@ -61,17 +62,20 @@ function handleMessage(msg) {
     uploadMaxBytes = Number(msg.upload_max_bytes) > 0 ? Number(msg.upload_max_bytes) : 0;
     updateAttachButton();
     // Track timeline on status changes
+    // Keyed by host|pane_id: two hosts each have a `w1:p2`, and a status map keyed by the bare id
+    // read one host's transition as the other's.
     for (const a of msg.agents) {
-      const prev = prevStatuses[a.pane_id];
+      const key = paneKey(a.host, a.pane_id);
+      const prev = prevStatuses[key];
       if (prev && prev !== a.status) {
         timeline.unshift({project: a.project, agent: a.agent, status: a.status, time: new Date()});
         if (timeline.length > 100) timeline.pop();
       }
-      prevStatuses[a.pane_id] = a.status;
+      prevStatuses[key] = a.status;
     }
-    const previousAgents = new Map(agents.map(agent => [agent.pane_id, agent]));
+    const previousAgents = new Map(agents.map(agent => [paneKey(agent.host, agent.pane_id), agent]));
     agents = msg.agents.map(agent => {
-      const previous = previousAgents.get(agent.pane_id);
+      const previous = previousAgents.get(paneKey(agent.host, agent.pane_id));
       if (agent.status !== 'blocked' || !previous) return agent;
       return {
         ...agent,
@@ -92,19 +96,20 @@ function handleMessage(msg) {
   else if (msg.type === 'agent_update') {
     const update = msg.agent;
     if (!update || !update.pane_id) return;
-    const existing = agents.find(a => a.pane_id === update.pane_id);
-    const previousStatus = existing?.status || prevStatuses[update.pane_id];
+    const updateKey = paneKey(update.host, update.pane_id);
+    const existing = agents.find(a => paneKey(a.host, a.pane_id) === updateKey);
+    const previousStatus = existing?.status || prevStatuses[updateKey];
     if (existing) Object.assign(existing, update);
     else agents.push({...update});
     if (previousStatus && previousStatus !== update.status) {
       timeline.unshift({project: update.project, agent: update.agent, status: update.status, time: new Date()});
       if (timeline.length > 100) timeline.pop();
     }
-    prevStatuses[update.pane_id] = update.status;
+    prevStatuses[updateKey] = update.status;
     render();
   }
   else if (msg.type === 'blocked') {
-    const a = agents.find(x => x.pane_id === msg.pane_id);
+    const a = agents.find(x => paneKey(x.host, x.pane_id) === paneKey(msg.host, msg.pane_id));
     if (a) {
       a.status='blocked';
       a.prompt=msg.prompt;
@@ -128,11 +133,11 @@ function handleMessage(msg) {
       if (timeline.length > 100) timeline.pop();
     }
     render();
-    if (msg.pane_id===activePane) openTerminal(activePane);
-  } else if (msg.type === 'pane_content' && msg.pane_id === activePane) {
+    if (paneIsOpen(msg.host, msg.pane_id)) openTerminal(activePaneKey());
+  } else if (msg.type === 'pane_content' && paneIsOpen(msg.host, msg.pane_id)) {
     if (msg.process && msg.process.name) {
-      paneProcess[msg.pane_id] = msg.process;
-      const shell = shellPane(msg.pane_id);
+      paneProcess[activePaneKey()] = msg.process;
+      const shell = shellPane(activePaneKey());
       if (shell) {
         document.getElementById('termTitle').textContent =
           `${shell.label||shell.project||shell.pane_id} · ${msg.process.name}`;
@@ -163,7 +168,7 @@ function handleMessage(msg) {
     } else {
       el.scrollTop = el.scrollHeight;
     }
-  } else if (msg.type === 'history' && msg.pane_id === activePane) {
+  } else if (msg.type === 'history' && paneIsOpen(msg.host, msg.pane_id)) {
     if (msg.for === 'older') receiveOlder(msg); else receiveHistory(msg);
   }
 }

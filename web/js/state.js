@@ -1,5 +1,5 @@
 
-let ws = null, agents = [], activePane = null, refreshInterval = null, userScrolledUp = false;
+let ws = null, agents = [], activePane = null, activePaneHost = null, refreshInterval = null, userScrolledUp = false;
 // The last question_toggle / question_submit the relay refused, as {pane_id, option, message, at}.
 // A refusal used to be a sound and nothing else, which is unreadable on a phone in a pocket: the
 // button stayed ticked over a pane where nothing had happened. Rendered by the session dock for
@@ -21,10 +21,40 @@ let shellPanes = [];
 // What is running in the pane currently open, once it has been asked for. pane_id -> {name,cmdline}
 let paneProcess = {};
 
-function shellPane(id) { return shellPanes.find(p => p.pane_id === id); }
-// One lookup for both kinds. Agents win: a pane_id is unique per host and the two lists are
-// disjoint, but if a pane gains an agent between polls the agent record is the fuller one.
-function paneById(id) { return agents.find(a => a.pane_id === id) || shellPane(id); }
+// ---- Pane identity ---------------------------------------------------------
+//
+// A pane is addressed as `host|pane_id`, the same `host|id` key spaces and tabs already use (see
+// splitKey in spaces.js). Every herdr numbers its own panes, so `w1:p2` names a pane on each host
+// this relay polls: a bare id draws two panes as one card, and a key press aimed at one lands in
+// the other. `activePane` stays the bare id every renderer and test already reads, and
+// `activePaneHost` beside it says which machine; `activePaneKey()` is the pair. A pane opened
+// without a host field is this machine's, which is what keeps old links and clients working.
+function paneKey(host, paneId) { return `${host || 'local'}|${paneId || ''}`; }
+function paneHost(p) { return (p && p.host) || 'local'; }
+function activePaneKey() { return paneKey(activePaneHost, activePane); }
+function paneIsOpen(host, paneId) {
+  return !!activePane && activePaneKey() === paneKey(host, paneId);
+}
+function hideActivePane() { activePane = null; activePaneHost = null; }
+// What goes on the wire for a pane-targeted message. The host is sent only when it is not this
+// machine: absent already means local, so a message for a local pane stays byte-identical.
+function paneFields(key) {
+  const {host, id} = splitKey(key || '');
+  return host === 'local' ? {pane_id: id} : {pane_id: id, host};
+}
+
+function shellPane(key) {
+  const {host, id} = splitKey(key || '');
+  return shellPanes.find(p => p.pane_id === id && paneHost(p) === host);
+}
+function agentByKey(key) {
+  const {host, id} = splitKey(key || '');
+  return agents.find(a => a.pane_id === id && paneHost(a) === host);
+}
+// One lookup for both kinds. Agents win: the two lists are disjoint, but if a pane gains an agent
+// between polls the agent record is the fuller one. Readers that must tell the two apart (a shell
+// takes a typed command, an agent takes an approval) use agentByKey/shellPane instead.
+function paneById(key) { return agentByKey(key) || shellPane(key); }
 let timeline = [], prevStatuses = {};
 // Selections are host-qualified keys, not bare ids: every herdr numbers its own workspaces w1,
 // w2, ... so on a relay watching two hosts an id alone picks out two different spaces.

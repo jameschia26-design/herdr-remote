@@ -89,8 +89,8 @@ function toggleQuickDock() {
 function quickSend(text) {
   if (!ws || !activePane) return;
   if(window.cue) cue('success');
-  ws.send(JSON.stringify({type:'send_text', pane_id: activePane, text: text}));
-  ws.send(JSON.stringify({type:'send_keys', pane_id: activePane, keys:['Enter']}));
+  ws.send(JSON.stringify({type:'send_text', ...paneFields(activePaneKey()), text: text}));
+  ws.send(JSON.stringify({type:'send_keys', ...paneFields(activePaneKey()), keys:['Enter']}));
   showDock(null);
   setTimeout(refreshPane, 500);
 }
@@ -159,7 +159,7 @@ function hideArrows(){}
 function respond(t, promptId){
   if(!ws||!activePane)return;
   if(window.cue)cue('success');
-  ws.send(JSON.stringify({type:'respond',pane_id:activePane,prompt_id:promptId||'',text:t}));
+  ws.send(JSON.stringify({type:'respond',...paneFields(activePaneKey()),prompt_id:promptId||'',text:t}));
   document.getElementById('quickActions').innerHTML='';
   setTimeout(refreshPane,500);
 }

@@ -196,13 +196,18 @@ class RelayConfigurationTests(unittest.TestCase):
                 self.assertEqual(relay.run_herdr("pane", "list"), "")
 
 
+def local(pane_id):
+    """The host-qualified key every per-pane map uses (see relay.pane_key)."""
+    return ("local", pane_id)
+
+
 class RelayPaneStateTests(unittest.TestCase):
     def test_stale_panes_are_removed_from_agent_cache(self):
         with loaded_relay() as relay:
-            relay.known_panes.update({"active-pane", "stale-pane"})
+            relay.known_panes.update({local("active-pane"), local("stale-pane")})
             relay.agent_cache.update({
-                "active-pane": {"pane_id": "active-pane", "project": "current"},
-                "stale-pane": {"pane_id": "stale-pane", "project": "old"},
+                local("active-pane"): {"pane_id": "active-pane", "project": "current"},
+                local("stale-pane"): {"pane_id": "stale-pane", "project": "old"},
             })
 
             relay.update_pane_maps([
@@ -211,12 +216,12 @@ class RelayPaneStateTests(unittest.TestCase):
 
             # Stale panes are dropped; surviving entries are refreshed from the
             # poll rather than keeping whatever was cached previously.
-            self.assertNotIn("stale-pane", relay.agent_cache)
-            self.assertNotIn("stale-pane", relay.known_panes)
-            self.assertEqual(list(relay.agent_cache), ["active-pane"])
+            self.assertNotIn(local("stale-pane"), relay.agent_cache)
+            self.assertNotIn(local("stale-pane"), relay.known_panes)
+            self.assertEqual(list(relay.agent_cache), [local("active-pane")])
             # `project: current` is gone -- the point of the assertion. The two activity stamps are
             # added by the same call (stamp_activity) and are asserted where they belong.
-            cached = dict(relay.agent_cache["active-pane"])
+            cached = dict(relay.agent_cache[local("active-pane")])
             for stamp in ("last_active_at", "last_seen_at"):
                 cached.pop(stamp, None)
             self.assertEqual(cached, {"pane_id": "active-pane", "remote": None})
@@ -827,11 +832,11 @@ class RelaySessionSwitchTests(unittest.TestCase):
 
     def test_reset_pane_state_clears_only_pane_keyed_state(self):
         with loaded_relay() as relay:
-            relay.known_panes.add("w1:p1")
-            relay.agent_cache["w1:p1"] = {"pane_id": "w1:p1"}
-            relay.pane_remote_map["w1:p1"] = None
-            relay.last_statuses["w1:p1"] = "working"
-            relay.last_blocked_prompts["w1:p1"] = ("pid", (), "prompt?")
+            relay.known_panes.add(local("w1:p1"))
+            relay.agent_cache[local("w1:p1")] = {"pane_id": "w1:p1"}
+            relay.pane_remote_map[local("w1:p1")] = None
+            relay.last_statuses[local("w1:p1")] = "working"
+            relay.last_blocked_prompts[local("w1:p1")] = ("pid", (), "prompt?")
             relay.clients.add("sentinel-client")
             relay.push_subscriptions.append({"endpoint": "x"})
             before = relay.POLL_GENERATION
@@ -852,7 +857,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
         # The docstring says all pane-keyed state; pane_id is session-local, so a retained ref
         # answers a history read in the new session with the old one's transcript.
         with loaded_relay() as relay:
-            relay.pane_session_map["w1:p1"] = {"kind": "id", "value": "abc-123", "agent": "claude"}
+            relay.pane_session_map[local("w1:p1")] = {"kind": "id", "value": "abc-123", "agent": "claude"}
 
             relay.reset_pane_state()
 
@@ -864,14 +869,14 @@ class RelaySessionSwitchTests(unittest.TestCase):
         # fingerprint survives and suppresses a real notification.
         with loaded_relay() as relay:
             fingerprint = ("prompt-1", (), "Deploy to prod?")
-            relay.known_panes.add("w1:p1")
-            relay.last_blocked_prompts["w1:p1"] = fingerprint
+            relay.known_panes.add(local("w1:p1"))
+            relay.last_blocked_prompts[local("w1:p1")] = fingerprint
 
             relay.update_pane_maps([{"pane_id": "w1:p1", "remote": None}])
-            self.assertEqual(relay.last_blocked_prompts.get("w1:p1"), fingerprint)
+            self.assertEqual(relay.last_blocked_prompts.get(local("w1:p1")), fingerprint)
 
             relay.reset_pane_state()
-            self.assertIsNone(relay.last_blocked_prompts.get("w1:p1"))
+            self.assertIsNone(relay.last_blocked_prompts.get(local("w1:p1")))
 
     def test_stale_poll_bails_without_mutating_state(self):
         with loaded_relay() as relay:
@@ -951,8 +956,8 @@ class RelaySessionSwitchTests(unittest.TestCase):
         # push channel; the stale notification is replaced in place by the next block, which
         # shares its tag.
         with loaded_relay() as relay:
-            relay.last_statuses["w1:p1"] = "blocked"
-            relay.last_blocked_prompts["w1:p1"] = ("p1", (), "Deploy?")
+            relay.last_statuses[local("w1:p1")] = "blocked"
+            relay.last_blocked_prompts[local("w1:p1")] = ("p1", (), "Deploy?")
             agents = [{"pane_id": "w1:p1", "agent": "claude", "status": "idle",
                        "cwd": "/tmp/x", "project": "x", "host": "local", "remote": None}]
 
@@ -964,8 +969,8 @@ class RelaySessionSwitchTests(unittest.TestCase):
 
             push.assert_not_awaited()
             # The prompt is still forgotten, so the next block counts as new and does notify.
-            self.assertNotIn("w1:p1", relay.last_blocked_prompts)
-            self.assertEqual(relay.last_statuses, {"w1:p1": "idle"})
+            self.assertNotIn(local("w1:p1"), relay.last_blocked_prompts)
+            self.assertEqual(relay.last_statuses, {local("w1:p1"): "idle"})
 
     def test_a_shell_flip_forgets_the_blocked_prompt_so_the_next_block_notifies(self):
         # The stale sweep only forgets panes that disappear. A pane can instead stop reporting a
@@ -983,11 +988,11 @@ class RelaySessionSwitchTests(unittest.TestCase):
                  mock.patch.object(relay, "broadcast", new=mock.AsyncMock()), \
                  mock.patch.object(relay, "send_web_push", new=push):
                 asyncio.run(relay._poll_once())
-                self.assertIn("w1:p1", relay.last_blocked_prompts)
+                self.assertIn(local("w1:p1"), relay.last_blocked_prompts)
 
                 asyncio.run(relay._poll_once())        # the pane is a shell now
-                self.assertNotIn("w1:p1", relay.last_blocked_prompts)
-                self.assertNotIn("w1:p1", relay.last_statuses)
+                self.assertNotIn(local("w1:p1"), relay.last_blocked_prompts)
+                self.assertNotIn(local("w1:p1"), relay.last_statuses)
 
                 asyncio.run(relay._poll_once())        # an agent is back, and blocked again
 
@@ -1073,7 +1078,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
 
             # One notification for the block; the re-broadcast is an update and stays quiet.
             self.assertEqual(push.await_count, 1)
-            self.assertIn("w1:p1", relay.last_blocked_prompts)
+            self.assertIn(local("w1:p1"), relay.last_blocked_prompts)
 
     def test_reset_pane_state_drains_queued_events(self):
         # An event queued before a switch (never dequeued by event_push)
@@ -1099,7 +1104,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
     def test_apply_session_switch_updates_persists_and_resets(self):
         with loaded_relay() as relay:
             saved = {}
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
 
             with mock.patch.object(relay, "_save_active_sessions",
                                    side_effect=lambda: saved.update(relay.ACTIVE_SESSIONS)), \
@@ -1132,7 +1137,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
         # denylist (e.g. a traversal/metacharacter filter) would let those
         # through, so this pins the exact-match allowlist specifically.
         with loaded_relay() as relay:
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
             before = dict(relay.ACTIVE_SESSIONS)
             with mock.patch.object(relay, "audit"):
                 names = {"personal"}
@@ -1153,7 +1158,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
                 self.assertIn("unknown session", err)
 
             self.assertEqual(relay.ACTIVE_SESSIONS, before)
-            self.assertIn("w1:p1", relay.known_panes)
+            self.assertIn(local("w1:p1"), relay.known_panes)
 
     def test_apply_session_switch_rejects_non_string_session(self):
         # session ends up in `x not in names` against a set; a list or dict
@@ -1178,7 +1183,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
     def test_apply_session_switch_rejects_unknown_host(self):
         with loaded_relay() as relay:
             relay.REMOTES.clear()
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
             before = dict(relay.ACTIVE_SESSIONS)
             with mock.patch.object(relay, "audit"):
                 ok, err, changed = relay.apply_session_switch(
@@ -1188,7 +1193,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
             self.assertFalse(changed)
             self.assertIn("unknown host", err)
             self.assertEqual(relay.ACTIVE_SESSIONS, before)
-            self.assertIn("w1:p1", relay.known_panes)
+            self.assertIn(local("w1:p1"), relay.known_panes)
 
     def test_apply_session_switch_allows_stopped_session(self):
         with loaded_relay() as relay:
@@ -1225,7 +1230,7 @@ class RelaySessionSwitchTests(unittest.TestCase):
         # cache under the new session is exactly the cross-session leak the
         # reset exists to prevent.
         with loaded_relay() as relay:
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
             with mock.patch.object(relay, "_save_active_sessions",
                                    side_effect=OSError("disk full")), \
                  mock.patch.object(relay, "audit") as audit_mock:
@@ -1248,14 +1253,14 @@ class RelaySessionSwitchTests(unittest.TestCase):
                 self.assertTrue(ok)
                 self.assertTrue(changed)   # the real switch
 
-                relay.known_panes.add("w1:p1")
+                relay.known_panes.add(local("w1:p1"))
                 ok, err, changed = relay.apply_session_switch(
                     "local", "default", names={"default"})
 
             self.assertTrue(ok)
             self.assertEqual(err, "")
             self.assertFalse(changed)   # the no-op re-selection
-            self.assertIn("w1:p1", relay.known_panes)
+            self.assertIn(local("w1:p1"), relay.known_panes)
 
     def test_session_switch_names_reports_an_unknown_host_as_none(self):
         """None, not an empty set: the handler passes it straight through, and an empty set
@@ -1480,7 +1485,7 @@ class RelayResponseTests(unittest.TestCase):
     def test_respond_sends_correlated_acknowledgement(self):
         with loaded_relay() as relay:
             pane_id = "pane-1"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             content = "yes, single permission"
             request_id = "request-123"
             ws = _FakeWebSocket(
@@ -1515,8 +1520,8 @@ class RelayResponseTests(unittest.TestCase):
         with loaded_relay() as relay:
             pane_id = "pane-1"
             remote = "agent-host"
-            relay.known_panes.add(pane_id)
-            relay.pane_remote_map[pane_id] = remote
+            relay.known_panes.add(local(pane_id))
+            relay.pane_remote_map[local(pane_id)] = remote
             content = "yes, single permission"
             ws = _FakeWebSocket(
                 [json.dumps({
@@ -1551,7 +1556,7 @@ class RelayResponseTests(unittest.TestCase):
     def test_respond_does_not_send_enter_when_send_text_fails(self):
         with loaded_relay() as relay:
             pane_id = "pane-1"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             content = "yes, single permission"
             ws = _FakeWebSocket(
                 [json.dumps({
@@ -1579,7 +1584,7 @@ class RelayResponseTests(unittest.TestCase):
 
     def _send_text(self, relay, returncode, stderr=""):
         pane_id = "pane-1"
-        relay.known_panes.add(pane_id)
+        relay.known_panes.add(local(pane_id))
         ws = _FakeWebSocket([json.dumps({
             "type": "send_text", "pane_id": pane_id, "text": "hello", "request_id": "r1",
         })])
@@ -1612,7 +1617,7 @@ class RelayResponseTests(unittest.TestCase):
         # needs to know it was THIS text, for THIS pane, to put it back in the box.
         with loaded_relay() as relay:
             pane_id = "pane-1"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             content = "some menu the relay cannot parse"
             ws = _FakeWebSocket([json.dumps({
                 "type": "respond", "pane_id": pane_id, "text": "please look again",
@@ -1808,7 +1813,7 @@ class RelayQuestionTests(unittest.TestCase):
     def test_arbitrary_response_is_rejected_for_non_question_prompt(self):
         with loaded_relay() as relay:
             pane_id = "pane-1"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             content = "Approve this tool?"
             ws = _FakeWebSocket([
                 json.dumps({
@@ -1831,7 +1836,7 @@ class RelayQuestionTests(unittest.TestCase):
             pane_id = "pane-1"
             old_content = "Run read-only status command?\nyes, single permission"
             current_content = "Delete production data?\nyes, single permission"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([
                 json.dumps({
                     "type": "respond",
@@ -1854,7 +1859,7 @@ class RelayQuestionTests(unittest.TestCase):
             pane_id = "pane-1"
             old_content = "Enter your response:\nWhich environment?"
             current_content = "Enter your response:\nType the production deletion token"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([
                 json.dumps({
                     "type": "respond",
@@ -1877,7 +1882,7 @@ class RelayQuestionTests(unittest.TestCase):
             pane_id = "pane-1"
             old_content = "Run read-only status command?\nyes, single permission"
             current_content = "Delete production data?\nyes, single permission"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([
                 json.dumps({
                     "type": "send_keys",
@@ -1952,7 +1957,7 @@ class RelayKeyGrammarTests(unittest.TestCase):
         """The Ctrl presets in web/index.html were rejected wholesale by the old allowlist."""
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "send_keys",
                 "pane_id": pane_id,
@@ -1979,7 +1984,7 @@ class RelayKeyGrammarTests(unittest.TestCase):
         for keys in ([], "ctrl+c", None):
             with self.subTest(keys=keys):
                 with loaded_relay() as relay:
-                    relay.known_panes.add(pane_id)
+                    relay.known_panes.add(local(pane_id))
                     ws = _FakeWebSocket([json.dumps({
                         "type": "send_keys", "pane_id": pane_id, "keys": keys,
                     })])
@@ -1998,7 +2003,7 @@ class RelayKeyGrammarTests(unittest.TestCase):
         """
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "send_keys", "pane_id": pane_id, "keys": ["Enter", "Insert"],
             })])
@@ -2063,7 +2068,7 @@ class RelayCsiKeyTests(unittest.TestCase):
     def test_a_page_key_goes_out_as_text_not_as_a_key(self):
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "send_keys", "pane_id": pane_id, "keys": ["PageUp"], "request_id": "req-1",
             })])
@@ -2082,7 +2087,7 @@ class RelayCsiKeyTests(unittest.TestCase):
         """The key queue composes arbitrary runs, and [Escape, PageUp, Enter] must arrive so."""
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "send_keys", "pane_id": pane_id,
                 "keys": ["Escape", "PageUp", "PageDown", "Enter"],
@@ -2106,7 +2111,7 @@ class RelayCsiKeyTests(unittest.TestCase):
         """A half-delivered queue must not answer ok, and must not send the rest."""
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "send_keys", "pane_id": pane_id, "keys": ["PageUp", "Enter"],
             })])
@@ -2124,7 +2129,7 @@ class RelayCommandTests(unittest.TestCase):
         with loaded_relay() as relay:
             pane_id = "pane-1"
             request_id = "request-123"
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket(
                 [json.dumps({
                     "type": "send_keys",
@@ -2200,10 +2205,10 @@ class RelayEventPushTests(unittest.IsolatedAsyncioTestCase):
         )
         for case, snapshot, expected_agents in cases:
             with self.subTest(case=case), loaded_relay() as relay:
-                relay.known_panes.update({"event-pane", "stale-pane"})
-                relay.pane_remote_map["event-pane"] = "existing-host"
-                relay.pane_remote_map["stale-pane"] = "old-host"
-                relay.last_statuses["stale-pane"] = "idle"
+                relay.known_panes.update({local("event-pane"), local("stale-pane")})
+                relay.pane_remote_map[local("event-pane")] = "existing-host"
+                relay.pane_remote_map[local("stale-pane")] = "old-host"
+                relay.last_statuses[local("stale-pane")] = "idle"
                 messages = []
                 broadcasts_complete = asyncio.Event()
 
@@ -2263,13 +2268,16 @@ class RelayEventPushTests(unittest.IsolatedAsyncioTestCase):
                 read_pane.assert_called_once_with(
                     "event-pane", remote=expected_event_remote
                 )
-                expected_pane_ids = {agent["pane_id"] for agent in expected_agents}
+                expected_pane_ids = {
+                    relay.pane_key(agent.get("host"), agent["pane_id"]) for agent in expected_agents
+                }
                 expected_remote_map = {
-                    agent["pane_id"]: agent.get("remote") for agent in expected_agents
+                    relay.pane_key(agent.get("host"), agent["pane_id"]): agent.get("remote")
+                    for agent in expected_agents
                 }
                 self.assertEqual(relay.known_panes, expected_pane_ids)
                 self.assertEqual(relay.pane_remote_map, expected_remote_map)
-                self.assertNotIn("stale-pane", relay.last_statuses)
+                self.assertNotIn(local("stale-pane"), relay.last_statuses)
 
 
 class RelayTerminalTitleTests(unittest.TestCase):
@@ -2598,9 +2606,12 @@ def _dotted(node):
 UPLOAD_CHUNK = 256 * 1024
 
 
-def upload_messages(upload_id, data, name="shot.png", pane_id="w1:p1", size=None):
-    msgs = [{"type": "upload_start", "pane_id": pane_id, "upload_id": upload_id,
-             "name": name, "size": len(data) if size is None else size}]
+def upload_messages(upload_id, data, name="shot.png", pane_id="w1:p1", size=None, host=None):
+    start = {"type": "upload_start", "pane_id": pane_id, "upload_id": upload_id,
+             "name": name, "size": len(data) if size is None else size}
+    if host:
+        start["host"] = host
+    msgs = [start]
     for seq, start in enumerate(range(0, len(data), UPLOAD_CHUNK)):
         msgs.append({"type": "upload_chunk", "upload_id": upload_id, "seq": seq,
                      "data": base64.b64encode(data[start:start + UPLOAD_CHUNK]).decode()})
@@ -2639,7 +2650,7 @@ class RelayUploadTests(unittest.TestCase):
     def relay_with_root(self):
         with loaded_relay() as relay, tempfile.TemporaryDirectory() as root:
             relay.UPLOAD_ROOT = root
-            relay.known_panes.add(self.PANE)
+            relay.known_panes.add(local(self.PANE))
             yield relay
 
     @staticmethod
@@ -2802,9 +2813,10 @@ class RelayUploadTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout=(printed + "\n").encode(), stderr=b"")
 
         with self.relay_with_root() as relay:
-            relay.pane_remote_map[self.PANE] = "user@box"
+            relay.known_panes.add(("user@box", self.PANE))
             with mock.patch.object(relay.subprocess, "run", side_effect=fake_run):
-                sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, data))
+                sent = self.run_client(
+                    relay, upload_messages(self.UPLOAD_ID, data, host="user@box"))
 
             (result,) = self.results(sent)
             self.assertTrue(result["ok"], result)
@@ -2824,9 +2836,10 @@ class RelayUploadTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"mkdir: /secret: denied")
 
         with self.relay_with_root() as relay:
-            relay.pane_remote_map[self.PANE] = "user@box"
+            relay.known_panes.add(("user@box", self.PANE))
             with mock.patch.object(relay.subprocess, "run", side_effect=fake_run):
-                sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, b"data"))
+                sent = self.run_client(
+                    relay, upload_messages(self.UPLOAD_ID, b"data", host="user@box"))
 
             (result,) = self.results(sent)
             self.assertFalse(result["ok"])
@@ -2933,13 +2946,16 @@ class RelayUploadTests(unittest.TestCase):
             self.assertEqual(agents["upload_max_bytes"], relay.UPLOAD_MAX_BYTES)
 
     def test_a_failed_pane_list_marks_the_host_not_ok(self):
+        # The listing itself is pure now, so what a read says about its host is registered by the
+        # poll that still has a generation to check -- driven here the same way.
         with loaded_relay() as relay:
             with mock.patch.object(relay, "run_herdr", return_value=""):
-                relay.list_panes_from_host()
+                self.assertEqual(relay.list_panes_from_host(), ([], []))
+                relay.register_pane_read(relay.read_panes_from_host())
             self.assertIs(relay.pane_list_ok["local"], False)
             empty = json.dumps({"result": {"panes": []}})
             with mock.patch.object(relay, "run_herdr", return_value=empty):
-                relay.list_panes_from_host()
+                relay.register_pane_read(relay.read_panes_from_host())
             self.assertIs(relay.pane_list_ok["local"], True)
 
     def test_a_herdr_error_reply_marks_the_host_not_ok(self):
@@ -2961,14 +2977,14 @@ class RelayUploadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_more_files_are_placed_at_once_than_there_are_slots(self):
         with loaded_relay() as relay:
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
             live = 0
             peak = 0
             started = asyncio.Event()
             release = threading.Event()
             loop = asyncio.get_running_loop()
 
-            def slow_store(spool_path, pane_id, name):
+            def slow_store(spool_path, pane_id, name, host="local"):
                 nonlocal live, peak
                 live += 1
                 peak = max(peak, live)
@@ -3200,13 +3216,12 @@ class RelayUploadSweepTests(unittest.TestCase):
 
     def test_store_upload_offers_the_windows_form_of_the_write(self):
         with self.relay_with_root() as relay:
-            relay.pane_remote_map[self.PANE] = "james-pchome"
             relay.pane_refs_by_host["james-pchome"] = (None, {self.PANE: self.REF})
             spool = os.path.join(relay.UPLOAD_ROOT, "spool.part")
             Path(spool).write_bytes(b"x")
             with mock.patch.object(relay, "upload_ssh",
                                    return_value=(0, b"C:\\up\\shot.png")) as ssh:
-                path = relay.store_upload(spool, self.PANE, "shot.png")
+                path = relay.store_upload(spool, self.PANE, "shot.png", "james-pchome")
             self.assertEqual(path, "C:\\up\\shot.png")
             windows = ssh.call_args.kwargs["windows"]
             self.assertIn("OpenStandardInput", windows)
@@ -3462,6 +3477,112 @@ class RelayUploadSweepTests(unittest.TestCase):
                 relay.expire_uploads()
 
 
+class RelayHostQualifiedPaneTests(unittest.TestCase):
+    """One pane id on two machines is two panes, everywhere in the relay.
+
+    herdr numbers its panes per machine, so `w1:p2` exists on this host and on every HERDR_REMOTES
+    target this relay polls. Keyed by the bare id, a shell pane on one host cleared the blocked
+    fingerprint of the agent with the same id on the other, so the web push repeated every poll,
+    and it could evict that agent's cache entry outright.
+    """
+
+    LISTING = json.dumps({"result": {"panes": [
+        {"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked",
+         "agent_session": {"kind": "id", "value": "abc", "agent": "claude"}},
+    ]}})
+
+    def test_a_switch_during_the_listing_repopulates_no_pane_map(self):
+        """The listing itself is driven, not replaced: only the herdr CLI call is mocked, and the
+        session switch lands inside it. list_panes_from_host used to write pane_session_map before
+        returning, so the poll's generation check ran too late -- the stale read had already
+        refilled a map that reset_pane_state had just cleared."""
+        with loaded_relay() as relay:
+            def switch_during_list(*args, **kwargs):
+                relay.POLL_GENERATION += 1
+                return subprocess.CompletedProcess([], 0, stdout=self.LISTING, stderr="")
+
+            with mock.patch.object(relay, "run_herdr_result", side_effect=switch_during_list), \
+                 mock.patch.object(relay, "get_workspace_labels", return_value={}), \
+                 mock.patch.object(relay, "get_agent_names", return_value={}), \
+                 mock.patch.object(relay, "probe_idle_questions", return_value={}), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock()) as broadcast:
+                asyncio.run(relay._poll_once())
+
+            broadcast.assert_not_awaited()
+            self.assertEqual(relay.known_panes, set())
+            self.assertEqual(relay.agent_cache, {})
+            self.assertEqual(relay.shell_pane_map, {})
+            self.assertEqual(relay.pane_session_map, {})
+            self.assertEqual(relay.pane_remote_map, {})
+            self.assertEqual(relay.last_blocked_prompts, {})
+
+    def test_the_same_pane_id_on_two_hosts_does_not_repeat_the_blocked_push(self):
+        with loaded_relay() as relay:
+            blocked = [_pane("w1:p2", status="blocked", agent="claude", project="x", cwd="/tmp/x")]
+            shell = [_pane("w1:p2", host="gpu")]
+            push = mock.AsyncMock()
+            with mock.patch.object(relay, "get_all_panes",
+                                   side_effect=[(blocked, []), (blocked, shell)]), \
+                 mock.patch.object(relay, "read_pane", return_value="Deploy to prod?"), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "send_web_push", new=push):
+                asyncio.run(relay._poll_once())
+                self.assertEqual(push.await_count, 1)
+                asyncio.run(relay._poll_once())
+
+            self.assertEqual(push.await_count, 1,
+                             "the same block was announced twice -- the other host's shell cleared it")
+            self.assertEqual(set(relay.last_blocked_prompts), {("local", "w1:p2")})
+            self.assertIn(("local", "w1:p2"), relay.agent_cache)
+            self.assertIn(("gpu", "w1:p2"), relay.shell_pane_map)
+
+    def test_a_switch_during_the_blocked_read_announces_nothing(self):
+        with loaded_relay() as relay:
+            agents = [_pane("w1:p1", status="blocked", agent="claude", project="x", cwd="/tmp/x")]
+
+            def switch_during_read(pane_id, remote=None):
+                relay.POLL_GENERATION += 1
+                return "Deploy to prod?"
+
+            broadcast, push = mock.AsyncMock(), mock.AsyncMock()
+            with mock.patch.object(relay, "get_all_panes", return_value=(agents, [])), \
+                 mock.patch.object(relay, "probe_idle_questions", return_value={}), \
+                 mock.patch.object(relay, "read_pane", side_effect=switch_during_read), \
+                 mock.patch.object(relay, "broadcast", new=broadcast), \
+                 mock.patch.object(relay, "send_web_push", new=push):
+                asyncio.run(relay._poll_once())
+
+            types = [call.args[0].get("type") for call in broadcast.await_args_list]
+            self.assertNotIn("blocked", types,
+                             "a switch during the read still announced the old session's block")
+            push.assert_not_awaited()
+            self.assertEqual(relay.last_blocked_prompts, {})
+
+    def test_a_bare_pane_id_on_two_hosts_is_refused_and_an_explicit_host_reaches_one(self):
+        pane_id = "w0:p1"
+        with loaded_relay() as relay:
+            relay.known_panes.update({("local", pane_id), ("gpu", pane_id)})
+            relay.pane_remote_map[("gpu", pane_id)] = "gpu"
+            ws = _FakeWebSocket([
+                json.dumps({"type": "read_pane", "pane_id": pane_id}),
+                json.dumps({"type": "read_pane", "pane_id": pane_id, "host": "gpu"}),
+            ])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "run_herdr", return_value="output") as run:
+                asyncio.run(relay.handle_client(ws))
+
+            error = json.loads(ws.sent[0])
+            self.assertEqual(error["type"], "error")
+            self.assertIn("several hosts", error["message"])
+            run.assert_called_once_with(
+                "pane", "read", pane_id, "--lines", "30", "--source", "recent",
+                "--format", "text", remote="gpu",
+            )
+            reply = json.loads(ws.sent[1])
+            self.assertEqual((reply["type"], reply["pane_id"], reply["host"]),
+                             ("pane_content", pane_id, "gpu"))
+
+
 class RelayPaneReadSourceTests(unittest.TestCase):
     """Reads the relay makes on a timer must never harvest an agent's scrollback.
 
@@ -3482,7 +3603,7 @@ class RelayPaneReadSourceTests(unittest.TestCase):
     def test_client_read_picks_its_own_source_and_is_clamped_to_herdrs_ceiling(self):
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "read_pane", "pane_id": pane_id,
                 # `recent_unwrapped` is the socket spelling; the CLI wants the hyphen.
@@ -3500,7 +3621,7 @@ class RelayPaneReadSourceTests(unittest.TestCase):
     def test_client_read_refuses_an_unknown_source(self):
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({
                 "type": "read_pane", "pane_id": pane_id, "source": "scrollback",
             })])
@@ -3559,7 +3680,7 @@ class RelayAgentListingFormatTests(unittest.TestCase):
         # The harness banner is not activity. The resolved name is what strips it.
         self.assertEqual(agents[0]["title"], "")
         self.assertTrue(agents[0]["has_session"])
-        self.assertEqual(relay.pane_session_map["w7:p1"]["value"], "abc-123")
+        self.assertEqual(relay.pane_session_map[local("w7:p1")]["value"], "abc-123")
         self.assertEqual(relay.live_upload_refs("local")["w7:p1"], "id:abc-123")
 
     def test_new_format_lists_the_session_harness_when_the_top_level_key_is_absent(self):
@@ -3581,7 +3702,7 @@ class RelayAgentListingFormatTests(unittest.TestCase):
         # Same banner rule as the old format, using the name that lived on the session.
         self.assertEqual(agents[0]["title"], "")
         self.assertTrue(agents[0]["has_session"])
-        self.assertEqual(relay.pane_session_map["w7:p1"],
+        self.assertEqual(relay.pane_session_map[local("w7:p1")],
                          {"agent": "hermes", "kind": "id", "value": "sess-1",
                           "source": "herdr:hermes"})
         self.assertEqual(relay.live_upload_refs("local")["w7:p1"], "id:sess-1")
@@ -3607,7 +3728,7 @@ class RelayAgentListingFormatTests(unittest.TestCase):
             agents, _shells = self._list(relay, [pane])
         self.assertEqual(agents[0]["agent"], "pi")
         self.assertFalse(agents[0]["has_session"])
-        self.assertNotIn("w7:p1", relay.pane_session_map)
+        self.assertNotIn(local("w7:p1"), relay.pane_session_map)
         self.assertIsNone(relay.live_upload_refs("local")["w7:p1"])
 
     def test_a_session_that_names_no_harness_stays_trusted_on_the_old_format(self):
@@ -3620,7 +3741,7 @@ class RelayAgentListingFormatTests(unittest.TestCase):
             agents, _shells = self._list(relay, [pane])
         self.assertEqual(agents[0]["agent"], "claude")
         self.assertTrue(agents[0]["has_session"])
-        self.assertEqual(relay.pane_session_map["w7:p1"]["value"], "abc-123")
+        self.assertEqual(relay.pane_session_map[local("w7:p1")]["value"], "abc-123")
 
     def test_a_pane_with_neither_name_stays_a_shell(self):
         panes = [
@@ -3681,7 +3802,7 @@ class RelayPaneFieldTests(unittest.TestCase):
             self.assertTrue(agent["has_session"])
             # The ref itself stays server-side -- no client needs a session uuid.
             self.assertNotIn("agent_session", agent)
-            self.assertEqual(relay.pane_session_map["w0:p1"]["value"], "abc-123")
+            self.assertEqual(relay.pane_session_map[local("w0:p1")]["value"], "abc-123")
 
     def test_a_session_reported_for_a_different_harness_is_not_trusted(self):
         """herdr keeps reporting the LAST session a pane announced, across harness swaps."""
@@ -3691,14 +3812,14 @@ class RelayPaneFieldTests(unittest.TestCase):
             with mock.patch.object(relay, "run_herdr", return_value=json.dumps(panes)):
                 agents = relay.get_agents_from_host()
             self.assertFalse(agents[0]["has_session"])
-            self.assertNotIn("w0:p1", relay.pane_session_map)
+            self.assertNotIn(local("w0:p1"), relay.pane_session_map)
 
     def test_stale_panes_drop_their_session_ref(self):
         with loaded_relay() as relay:
-            relay.known_panes.add("gone")
-            relay.pane_session_map["gone"] = {"kind": "id", "value": "abc-123"}
+            relay.known_panes.add(local("gone"))
+            relay.pane_session_map[local("gone")] = {"kind": "id", "value": "abc-123"}
             relay.update_pane_maps([])
-            self.assertNotIn("gone", relay.pane_session_map)
+            self.assertNotIn(local("gone"), relay.pane_session_map)
 
     def test_a_pane_that_flips_to_a_shell_drops_its_session_ref(self):
         """agent -> shell keeps the pane id, so the stale sweep can never see it.
@@ -3710,14 +3831,14 @@ class RelayPaneFieldTests(unittest.TestCase):
         with loaded_relay() as relay:
             relay.update_pane_maps([{"pane_id": pane_id, "agent": "claude", "remote": None,
                                      "host": "local"}])
-            relay.pane_session_map[pane_id] = {"kind": "id", "value": "abc-123",
+            relay.pane_session_map[local(pane_id)] = {"kind": "id", "value": "abc-123",
                                                "agent": "claude"}
 
             # Same pane, now reporting no harness -- still listed, so not stale.
             relay.update_pane_maps([], [{"pane_id": pane_id, "remote": None, "host": "local"}])
 
-            self.assertNotIn(pane_id, relay.pane_session_map)
-            self.assertNotIn(pane_id, relay.agent_cache)
+            self.assertNotIn(local(pane_id), relay.pane_session_map)
+            self.assertNotIn(local(pane_id), relay.agent_cache)
 
             seen = []
 
@@ -3738,7 +3859,7 @@ class RelayPaneFieldTests(unittest.TestCase):
         read as 'this pane has no history' on every pane of every relay."""
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id})])
             with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
                  mock.patch.object(relay, "run_herdr") as run:
@@ -3771,9 +3892,9 @@ class RelayPaneFieldTests(unittest.TestCase):
             )
             relay.transcript.LOCAL_ROOTS = [root]
             relay.transcript.cache_clear()
-            relay.known_panes.add(pane_id)
-            relay.agent_cache[pane_id] = {"pane_id": pane_id, "agent": "claude"}
-            relay.pane_session_map[pane_id] = {"kind": "id", "value": session_id}
+            relay.known_panes.add(local(pane_id))
+            relay.agent_cache[local(pane_id)] = {"pane_id": pane_id, "agent": "claude"}
+            relay.pane_session_map[local(pane_id)] = {"kind": "id", "value": session_id}
             ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id})])
             with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
                  mock.patch.object(relay, "run_herdr") as run:
@@ -3802,9 +3923,9 @@ class RelayPaneFieldTests(unittest.TestCase):
                 "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
             relay.transcript.LOCAL_ROOTS = [root]
             relay.transcript.cache_clear()
-            relay.known_panes.add(pane_id)
-            relay.agent_cache[pane_id] = {"pane_id": pane_id, "agent": "claude"}
-            relay.pane_session_map[pane_id] = {"kind": "id", "value": session_id}
+            relay.known_panes.add(local(pane_id))
+            relay.agent_cache[local(pane_id)] = {"pane_id": pane_id, "agent": "claude"}
+            relay.pane_session_map[local(pane_id)] = {"kind": "id", "value": session_id}
             for marker, expected in (("older", "older"), (None, None)):
                 request = {"type": "get_history", "pane_id": pane_id}
                 if marker:
@@ -3834,12 +3955,12 @@ class RelayPaneFieldTests(unittest.TestCase):
                 directory.mkdir(parents=True)
                 (directory / f"rollout-2026-10-23T12-00-00-{session_id}.jsonl").write_bytes(blob)
                 relay.transcript.cache_clear()
-                relay.known_panes.add(pane_id)
-                relay.agent_cache[pane_id] = {"pane_id": pane_id, "agent": "codex"}
-                relay.pane_session_map[pane_id] = {
+                relay.known_panes.add(local(pane_id))
+                relay.agent_cache[local(pane_id)] = {"pane_id": pane_id, "agent": "codex"}
+                relay.pane_session_map[local(pane_id)] = {
                     "agent": "codex", "kind": "id", "value": session_id}
                 if remote:
-                    relay.pane_remote_map[pane_id] = remote
+                    relay.pane_remote_map[local(pane_id)] = remote
                 ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id})])
                 completed = subprocess.CompletedProcess([], 0, stdout=frame, stderr=b"")
                 with mock.patch.object(relay.transcript, "CODEX_ROOTS", [root]), \
@@ -3863,7 +3984,7 @@ class RelayPaneFieldTests(unittest.TestCase):
     def test_get_history_refuses_a_nonsense_cursor_type(self):
         pane_id = "w0:p1"
         with loaded_relay() as relay:
-            relay.known_panes.add(pane_id)
+            relay.known_panes.add(local(pane_id))
             ws = _FakeWebSocket([json.dumps(
                 {"type": "get_history", "pane_id": pane_id, "before": {"not": "a cursor"}}
             )])
@@ -3880,10 +4001,10 @@ class RelayPaneFieldTests(unittest.TestCase):
         body = (f"SIZE {len(row) + 1}\n" + row + "\n").encode()
         with loaded_relay() as relay:
             relay.transcript.cache_clear()
-            relay.known_panes.add(pane_id)
-            relay.pane_remote_map[pane_id] = "build-box"
-            relay.agent_cache[pane_id] = {"pane_id": pane_id, "agent": "claude"}
-            relay.pane_session_map[pane_id] = {"kind": "id", "value": session_id}
+            relay.known_panes.add(local(pane_id))
+            relay.pane_remote_map[local(pane_id)] = "build-box"
+            relay.agent_cache[local(pane_id)] = {"pane_id": pane_id, "agent": "claude"}
+            relay.pane_session_map[local(pane_id)] = {"kind": "id", "value": session_id}
             completed = subprocess.CompletedProcess([], 0, stdout=body, stderr=b"")
             ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id})])
             with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
@@ -4046,7 +4167,7 @@ class RelaySpacesTests(unittest.TestCase):
     def test_focus_routes_by_which_id_the_client_sent(self):
         with loaded_relay() as relay:
             self._relay_with_hierarchy(relay)
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
 
             sent, calls = self._run(relay, {"type": "focus", "pane_id": "w1:p1"})
             # A pane is focused through `agent focus`, which walks up to its tab and workspace.
@@ -4124,7 +4245,7 @@ class RelaySpacesTests(unittest.TestCase):
         """The web client used to send `/rename x` as pane text: claude has no such command, so it
         landed in the composer as literal characters."""
         with loaded_relay() as relay:
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
             sent, calls = self._run(
                 relay, {"type": "rename_agent", "pane_id": "w1:p1", "label": "reader port"})
             self.assertEqual(calls, [("agent", "rename", "w1:p1", "reader port")])
@@ -4236,10 +4357,10 @@ class RelayShellPaneTests(unittest.TestCase):
             with mock.patch.object(relay, "run_herdr", side_effect=self.herdr_stub):
                 agents, shells = relay.get_all_panes()
             relay.update_pane_maps(agents, shells)
-            self.assertIn("w1:p2", relay.known_panes)
-            self.assertIn("w1:p2", relay.shell_pane_map)
+            self.assertIn(local("w1:p2"), relay.known_panes)
+            self.assertIn(local("w1:p2"), relay.shell_pane_map)
             # ...but not as an agent: the blocked-prompt machinery reads agent_cache.
-            self.assertNotIn("w1:p2", relay.agent_cache)
+            self.assertNotIn(local("w1:p2"), relay.agent_cache)
 
     def test_a_caller_with_no_shell_list_does_not_evict_them(self):
         """event_push-shaped callers pass agents only; that must not sweep every shell pane."""
@@ -4248,14 +4369,14 @@ class RelayShellPaneTests(unittest.TestCase):
                 agents, shells = relay.get_all_panes()
             relay.update_pane_maps(agents, shells)
             relay.update_pane_maps(agents)
-            self.assertIn("w1:p2", relay.known_panes)
-            self.assertIn("w1:p2", relay.shell_pane_map)
+            self.assertIn(local("w1:p2"), relay.known_panes)
+            self.assertIn(local("w1:p2"), relay.shell_pane_map)
 
     def test_free_text_runs_as_a_command_on_a_shell_pane(self):
         """No question to detect, no approval to match: the text is a command and Enter runs it."""
         with loaded_relay(shell_panes="1") as relay:
-            relay.known_panes.add("w1:p2")
-            relay.shell_pane_map["w1:p2"] = {"pane_id": "w1:p2", "tab_id": "w1:t1"}
+            relay.known_panes.add(local("w1:p2"))
+            relay.shell_pane_map[local("w1:p2")] = {"pane_id": "w1:p2", "tab_id": "w1:t1"}
             ws = _FakeWebSocket([json.dumps(
                 {"type": "respond", "pane_id": "w1:p2", "text": "ls -la"})])
             with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
@@ -4280,11 +4401,11 @@ class RelayShellPaneTests(unittest.TestCase):
         """
         with loaded_relay(shell_panes="1") as relay:
             relay.update_pane_maps([], [_pane("w1:p2")])
-            self.assertIn("w1:p2", relay.shell_pane_map)
+            self.assertIn(local("w1:p2"), relay.shell_pane_map)
 
             relay.update_pane_maps([_pane("w1:p2", status="blocked")], [])
-            self.assertNotIn("w1:p2", relay.shell_pane_map)
-            self.assertIn("w1:p2", relay.agent_cache)
+            self.assertNotIn(local("w1:p2"), relay.shell_pane_map)
+            self.assertIn(local("w1:p2"), relay.agent_cache)
 
             ws = _FakeWebSocket([json.dumps(
                 {"type": "respond", "pane_id": "w1:p2", "text": "1", "prompt_id": "stale"})])
@@ -4303,18 +4424,18 @@ class RelayShellPaneTests(unittest.TestCase):
         new session's same-named agent answer with raw text plus Enter."""
         with loaded_relay(shell_panes="1") as relay:
             relay.update_pane_maps([], [_pane("w1:p2")])
-            self.assertIn("w1:p2", relay.shell_pane_map)
+            self.assertIn(local("w1:p2"), relay.shell_pane_map)
 
             relay.reset_pane_state()
 
             self.assertEqual(relay.shell_pane_map, {})
             relay.update_pane_maps([_pane("w1:p2", status="blocked")], [])
-            self.assertNotIn("w1:p2", relay.shell_pane_map)
+            self.assertNotIn(local("w1:p2"), relay.shell_pane_map)
 
     def test_free_text_is_still_refused_on_an_agent_pane(self):
         """The shell branch must not have opened the agent one."""
         with loaded_relay(shell_panes="1") as relay:
-            relay.known_panes.add("w1:p1")
+            relay.known_panes.add(local("w1:p1"))
             content = "Approve this tool?"
             ws = _FakeWebSocket([json.dumps(
                 {"type": "respond", "pane_id": "w1:p1", "text": "rm -rf /",
@@ -4336,7 +4457,7 @@ class RelayShellPaneTests(unittest.TestCase):
 
         for asked, expected in ((True, "vim"), (False, None)):
             with self.subTest(process=asked), loaded_relay(shell_panes="1") as relay:
-                relay.known_panes.add("w1:p2")
+                relay.known_panes.add(local("w1:p2"))
                 request = {"type": "read_pane", "pane_id": "w1:p2"}
                 if asked:
                     request["process"] = True
@@ -4688,7 +4809,7 @@ class AnswerKeyAfterMenuGoneTests(unittest.TestCase):
 
     def _send_keys(self, relay, keys, prompt_id=None, screen=CLAUDE_MENU):
         pane_id = "pane-1"
-        relay.known_panes.add(pane_id)
+        relay.known_panes.add(local(pane_id))
         message = {"type": "send_keys", "pane_id": pane_id, "keys": keys}
         if prompt_id is not None:
             message["prompt_id"] = prompt_id
@@ -5788,9 +5909,9 @@ class RelayIdAllowlistEventQueueTests(unittest.IsolatedAsyncioTestCase):
                         await task
 
             broadcast.assert_not_awaited()
-            self.assertNotIn(pane_id, relay.agent_cache)
-            self.assertNotIn(pane_id, relay.known_panes)
-            self.assertNotIn(pane_id, relay.last_blocked_prompts)
+            self.assertNotIn(local(pane_id), relay.agent_cache)
+            self.assertNotIn(local(pane_id), relay.known_panes)
+            self.assertNotIn(local(pane_id), relay.last_blocked_prompts)
 
     async def test_a_legitimate_event_still_goes_all_the_way_through(self):
         for pane_id in ("w0:p1", "pane-7", "gone:pane"):
@@ -5819,7 +5940,7 @@ class RelayIdAllowlistEventQueueTests(unittest.IsolatedAsyncioTestCase):
 
                 update = next(m for m in messages if m["type"] == "agent_update")
                 self.assertEqual(update["agent"]["pane_id"], pane_id)
-                self.assertEqual(relay.agent_cache[pane_id]["pane_id"], pane_id)
+                self.assertEqual(relay.agent_cache[local(pane_id)]["pane_id"], pane_id)
 
 
 class RelayWebSocketTokenTests(unittest.TestCase):

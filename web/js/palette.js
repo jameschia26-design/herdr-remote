@@ -43,7 +43,7 @@ const COMMANDS = {
 };
 
 function getAgentCommands() {
-  const a = agents.find(x => x.pane_id === activePane);
+  const a = agentByKey(activePaneKey());
   if (!a) return [];
   const key = (a.agent || '').toLowerCase();
   if (COMMANDS[key]) return COMMANDS[key];
@@ -80,8 +80,8 @@ function filterCommands() {
 function runCommand(cmd) {
   closePalette();
   if (!ws || !activePane) return;
-  ws.send(JSON.stringify({type:'send_text', pane_id: activePane, text: cmd}));
-  ws.send(JSON.stringify({type:'send_keys', pane_id: activePane, keys:['Enter']}));
+  ws.send(JSON.stringify({type:'send_text', ...paneFields(activePaneKey()), text: cmd}));
+  ws.send(JSON.stringify({type:'send_keys', ...paneFields(activePaneKey()), keys:['Enter']}));
   setTimeout(refreshPane, 500);
 }
 

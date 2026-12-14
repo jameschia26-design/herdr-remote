@@ -127,7 +127,7 @@ function agentCard(a, scope) {
   // escapes any JS string it is interpolated into -- HTML-escaping it does not help, because the
   // browser decodes the attribute before it parses the handler. The id travels as data only, and
   // bindRowHandlers wires the click and the Enter/Space from the dataset.
-  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(named)}, ${TRIAGE_META[bucket].label}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}">
+  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(named)}, ${TRIAGE_META[bucket].label}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-pane-host="${escapeAttr(paneHost(a))}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}">
     <span class="dot${pulseClass}" style="background:${TRIAGE_COLOR[bucket]}" aria-hidden="true"></span>
     <div class="info"><div class="project">${titleHtml(a, scope, hostHtml(a))}</div><div class="meta">${meta}</div></div>
     <span style="color:var(--muted);font-size:1.2rem" aria-hidden="true">›</span>
@@ -150,7 +150,7 @@ function shellCard(p, scope) {
     .join(' · ');
   return `<div class="agent shell${p.focused ? ' focused' : ''}" role="button" tabindex="0" data-shell="1"
     aria-label="${escapeAttr(named)}, terminal${p.focused ? ', focused in herdr' : ''}"
-    data-pane-id="${escapeAttr(p.pane_id)}" data-agent-name="${escapeAttr(named)}">
+    data-pane-id="${escapeAttr(p.pane_id)}" data-pane-host="${escapeAttr(paneHost(p))}" data-agent-name="${escapeAttr(named)}">
     <span class="dot dot-hollow" aria-hidden="true"></span>
     <div class="info"><div class="project">${titleHtml(p, scope, hostHtml(p))}</div><div class="meta">${meta}</div></div>
     <span style="color:var(--muted);font-size:1.2rem" aria-hidden="true">›</span>
@@ -204,7 +204,7 @@ function shellCard(p, scope) {
 let sibsAnchoredTo = null;
 
 function renderSiblings() {
-  const me = paneById(activePane);
+  const me = paneById(activePaneKey());
   // No workspace id means this relay reports no hierarchy at all, and every pane would look like a
   // sibling of every other one. Nothing is better than a wrong neighbourhood.
   const wsKey = me && me.workspace_id ? agentWorkspaceKey(me) : null;
@@ -240,7 +240,7 @@ function renderSibStrip(me, wsKey) {
   // One tab is not a choice, and 6 of the 10 agent panes measured sit in a single-tab space -- they
   // would each have paid a chip, and a rule, to be told the name of the only tab there is.
   if (groups.length < 2) {
-    strip.append(...all.map(p => siblingChip(p, p.pane_id === activePane)));
+    strip.append(...all.map(p => siblingChip(p, paneIsOpen(p.host, p.pane_id))));
     return true;
   }
   const mine = me && me.tab_id ? agentTabKey(me) : null;
@@ -256,7 +256,7 @@ function sibGroup(g, current) {
   box.className = 'sib-group';
   box.dataset.sibGroup = g.key;
   box.append(tabChip(g, g.panes, current),
-             ...g.panes.map(p => siblingChip(p, p.pane_id === activePane)));
+             ...g.panes.map(p => siblingChip(p, paneIsOpen(p.host, p.pane_id))));
   return box;
 }
 
@@ -266,8 +266,8 @@ function sibGroup(g, current) {
 // so it is left unanchored for the next caller that has one (openTerminal, after the view is shown).
 function anchorSibsToOpenPane() {
   const row = document.getElementById('termSibs');
-  if (!row || !row.clientWidth || sibsAnchoredTo === activePane) return;
-  sibsAnchoredTo = activePane;
+  if (!row || !row.clientWidth || sibsAnchoredTo === activePaneKey()) return;
+  sibsAnchoredTo = activePaneKey();
   scrollSibsToOpenPane();
 }
 
@@ -364,7 +364,10 @@ function tabChip(row, list, current) {
   chip.setAttribute('aria-label', `Tab ${row.name}, ${list.length} pane${list.length === 1 ? '' : 's'}`);
   // Tapping the tab you are already in would be a no-op switch; leave it inert rather than
   // re-entering openTerminal and closing the panels you have open.
-  if (!current) chip.onclick = () => openTerminal(tabLandingPane(list).pane_id);
+  if (!current) chip.onclick = () => {
+    const landing = tabLandingPane(list);
+    openTerminal(paneKey(paneHost(landing), landing.pane_id));
+  };
   return chip;
 }
 
@@ -390,6 +393,7 @@ function siblingChip(p, current) {
   const chip = document.createElement('button');
   chip.className = 'term-sib';
   chip.dataset.sibId = p.pane_id;
+  chip.dataset.sibHost = paneHost(p);
   chip.dataset.sibShell = shell ? '1' : '0';
   if (current) chip.setAttribute('aria-current', 'true');
   const dot = document.createElement('span');
@@ -407,7 +411,7 @@ function siblingChip(p, current) {
   chip.append(dot, name, tail);
   chip.setAttribute('aria-label',
     `${shell ? 'Terminal' : 'Agent'} ${name.textContent} ${tail.textContent}${current ? ', open' : ''}`);
-  if (!current) chip.onclick = () => openTerminal(p.pane_id);
+  if (!current) chip.onclick = () => openTerminal(paneKey(paneHost(p), p.pane_id));
   return chip;
 }
 
@@ -445,7 +449,7 @@ function clearPaneMirror() {
 function submitQuestion(promptId) {
   if (!ws || !activePane) return;
   if (window.cue) cue('success');
-  ws.send(JSON.stringify({type:'question_submit', pane_id:activePane, prompt_id:promptId||''}));
+  ws.send(JSON.stringify({type:'question_submit', ...paneFields(activePaneKey()), prompt_id:promptId||''}));
   document.getElementById('quickActions').replaceChildren();
   document.getElementById('actionKeys').replaceChildren();
   setTimeout(refreshPane, 500);
@@ -459,8 +463,8 @@ function submitQuestion(promptId) {
 // Drawn by BOTH dock branches. Submit exists in typing mode too, so a refusal there would
 // otherwise be a sound and nothing else -- which is the exact failure this notice was added to
 // end, reappearing on the one path that came with it.
-function questionErrorHint(paneId) {
-  if (!questionError || questionError.pane_id !== paneId) return null;
+function questionErrorHint(paneKeyValue) {
+  if (!questionError || paneKey(questionError.host, questionError.pane_id) !== paneKeyValue) return null;
   if (Date.now() - questionError.at >= QUESTION_ERROR_MS) return null;
   const failed = document.createElement('div');
   failed.className = 'qa-hint qa-error';
@@ -473,17 +477,22 @@ function questionErrorHint(paneId) {
 
 function clearDockIfAnswered() {
   if (!activePane) return;
-  const a = agents.find(x => x.pane_id === activePane);
+  const a = agentByKey(activePaneKey());
   if (a && a.status === 'blocked') return;
   const qa = document.getElementById('quickActions');
   const ak = document.getElementById('actionKeys');
   if (qa && qa.firstChild) qa.replaceChildren();
   if (ak && ak.firstChild) ak.replaceChildren();
   // Re-arm the one-shot keyboard focus, so the next question on this pane gets it again.
-  if (textFieldFocusedFor === activePane) textFieldFocusedFor = null;
+  if (textFieldFocusedFor === activePaneKey()) textFieldFocusedFor = null;
 }
 
-function openTerminal(paneId) {
+function openTerminal(pane) {
+  // `pane` is a host|pane_id key; a bare id is read as this machine's, which is what a notification
+  // link or a test written before the host field existed passes.
+  const {host, id} = splitKey(pane);
+  const paneId = id;
+  const key = paneKey(host, id);
   // Re-entered on every blocked event for the pane already open, so only a real switch closes these
   // -- the history panel belongs to one conversation, and the search holds the OTHER pane's output
   // in `originalContent`. Leaving the search open across a switch (which the sibling chips made a
@@ -491,13 +500,13 @@ function openTerminal(paneId) {
   // The reading state goes with them, for the same reason: a re-entry is a title refresh, and
   // resetting it on one would drop a reader who had paged back to the live screen the moment
   // their agent asked a question -- the one moment they are most likely to be reading.
-  if (activePane !== paneId) {
+  if (activePaneKey() !== key) {
     hideHistory(); hideSearch(); clearPaneMirror(); hideSendError();
     // The path an upload returns belongs in THIS pane's reply, and the box serves every pane. Back
     // cancels nothing, so a file still going up for this pane goes on, and one that landed while
     // the reader was away goes into the box now -- after hideSendError, so its notice stays.
-    cancelUploadsExcept(paneId);
-    releaseHeldUploads(paneId);
+    cancelUploadsExcept(key);
+    releaseHeldUploads(key);
     paneLines = PANE_LINES_BASE; paneFollowing = true; userScrolledUp = false;
     // The dead end is evidence about ONE pane's history: a bigger read that came back empty on the
     // last one must not follow the reader into the next.
@@ -508,10 +517,11 @@ function openTerminal(paneId) {
     sibsAnchoredTo = null;
   }
   activePane = paneId;
+  activePaneHost = host;
   markOpenCard();
   renderMoreRow();
-  const a = agents.find(x => x.pane_id===paneId);
-  const shell = shellPane(paneId);
+  const a = agentByKey(key);
+  const shell = shellPane(key);
   // A terminal is named by its id, because its directory usually is not unique on the host. The
   // process name lands here once the read comes back (see paneTitle).
   document.getElementById('termTitle').textContent = a
@@ -558,8 +568,8 @@ function openTerminal(paneId) {
     // Tapping "Type something" is a request for somewhere to type, so give them the keyboard --
     // once, on the way in. The relay has already walked the pane's cursor onto that row, which is
     // what opens the input; before that change the tap lit a button and produced no box at all.
-    if (textFieldFocusedFor !== paneId) {
-      textFieldFocusedFor = paneId;
+    if (textFieldFocusedFor !== key) {
+      textFieldFocusedFor = key;
       const input = document.getElementById('termInput');
       if (input) setTimeout(()=>input.focus(), 0);
     }
@@ -574,7 +584,7 @@ function openTerminal(paneId) {
       chosen.textContent = 'Still selected: ' + kept.join(', ');
       qa.appendChild(chosen);
     }
-    const refused = questionErrorHint(paneId);
+    const refused = questionErrorHint(key);
     if (refused) qa.appendChild(refused);
     // The only way off the input row is an arrow key -- Escape cancels the entire question and
     // throws the selection away, which is not what "go back" means. Without a control for it a
@@ -609,7 +619,7 @@ function openTerminal(paneId) {
     back.addEventListener('click',()=>sendKey('Down'));
     qa.appendChild(back);
   } else if (a&&a.status==='blocked') {
-    if (textFieldFocusedFor === paneId) textFieldFocusedFor = null;
+    if (textFieldFocusedFor === key) textFieldFocusedFor = null;
     // Two interactions carry a checkbox list: omp's own question grammar, and the numbered
     // checkbox menu every other harness draws (claude's AskUserQuestion with multiSelect). They
     // differ only in the keys the RELAY presses; the protocol shape a client sees is identical,
@@ -636,14 +646,14 @@ function openTerminal(paneId) {
           const selected=button.dataset.selected!=='true';
           button.dataset.selected=String(selected);
           button.classList.toggle('selected',selected);
-          ws.send(JSON.stringify({type:'question_toggle',pane_id:activePane,prompt_id:a.prompt_id,option}));
+          ws.send(JSON.stringify({type:'question_toggle',...paneFields(activePaneKey()),prompt_id:a.prompt_id,option}));
         });
       } else {
         button.addEventListener('click',()=>respond(option, a.prompt_id));
       }
       qa.appendChild(button);
     }
-    const refused = questionErrorHint(paneId);
+    const refused = questionErrorHint(key);
     if (refused) qa.appendChild(refused);
     if (multiQuestion) {
       const submit=document.createElement('button');

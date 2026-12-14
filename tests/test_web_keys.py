@@ -726,5 +726,79 @@ class WebComposerExpansionTests(unittest.TestCase):
         self.assertNotIn("\n", got["sent"][0]["text"])
 
 
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+@unittest.skipIf(_chrome() is None, "no chromium build available")
+class WebHostPaneKeyingTests(unittest.TestCase):
+    """One pane id on two machines is two panes in this app too.
+
+    Every herdr numbers its own panes, so a relay watching two hosts reports `w1:p1` twice. Keyed
+    by the bare id the page drew one card for the pair, and a keystroke aimed at one machine landed
+    in the other -- the relay refuses an ambiguous bare id for exactly this reason.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.page = _open_page()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.page.close()
+
+    def setUp(self):
+        self.page.evaluate("""() => {
+          document.getElementById('terminalView').classList.remove('active');
+          document.getElementById('agentListView').style.display = '';
+          window.__sent = [];
+          ws = {readyState: 1, send: payload => window.__sent.push(JSON.parse(payload))};
+          activePane = null; activePaneHost = null;
+          handleMessage({type: 'agents', agents: [
+            {pane_id: 'w1:p1', agent: 'claude', label: '', status: 'working', cwd: '/a',
+             project: 'api', host: 'local', remote: null, workspace_id: 'w1', tab_id: 'w1:t1',
+             title: '', focused: false, scrollback: 0, viewport_rows: 40, has_session: true},
+            {pane_id: 'w1:p1', agent: 'claude', label: '', status: 'idle', cwd: '/b',
+             project: 'gpu-work', host: 'gpu', remote: 'gpu', workspace_id: 'w1', tab_id: 'w1:t1',
+             title: '', focused: false, scrollback: 0, viewport_rows: 40, has_session: true},
+          ], panes: [], spaces: {workspaces: [], tabs: []}});
+        }""")
+
+    def sent(self):
+        return self.page.evaluate("() => window.__sent")
+
+    def test_both_hosts_draw_their_own_card(self):
+        keys = self.page.evaluate(
+            """() => [...document.querySelectorAll('#agents [data-pane-id="w1:p1"]')]
+                 .map(el => paneKey(el.dataset.paneHost, el.dataset.paneId))""")
+        self.assertEqual(sorted(keys), ["gpu|w1:p1", "local|w1:p1"])
+
+    def test_opening_the_remote_card_sends_its_host_and_keys_the_state_by_it(self):
+        self.page.eval_on_selector(
+            '#agents [data-pane-id="w1:p1"][data-pane-host="gpu"]', "el => el.click()")
+        reads = [m for m in self.sent() if m["type"] == "read_pane"]
+        self.assertTrue(reads, "opening the card sent no read")
+        self.assertEqual(reads[0]["pane_id"], "w1:p1")
+        self.assertEqual(reads[0]["host"], "gpu",
+                         "the read named a pane id that exists on both machines")
+        self.assertEqual(self.page.evaluate("() => activePaneKey()"), "gpu|w1:p1")
+        self.assertFalse(self.page.evaluate("() => paneIsOpen('local', 'w1:p1')"))
+        self.assertTrue(self.page.evaluate("() => paneIsOpen('gpu', 'w1:p1')"))
+
+    def test_a_keystroke_goes_to_the_host_the_card_came_from(self):
+        self.page.eval_on_selector(
+            '#agents [data-pane-id="w1:p1"][data-pane-host="gpu"]', "el => el.click()")
+        self.page.evaluate("() => { window.__sent = []; sendKey('Escape'); }")
+        sent = self.sent()
+        self.assertEqual(sent[0]["type"], "send_keys")
+        self.assertEqual((sent[0]["pane_id"], sent[0]["host"]), ("w1:p1", "gpu"))
+
+    def test_a_local_pane_still_sends_no_host(self):
+        """Absent means local on the wire, so a client that only ever has one machine sends exactly
+        what it always did."""
+        self.page.eval_on_selector(
+            '#agents [data-pane-id="w1:p1"][data-pane-host="local"]', "el => el.click()")
+        reads = [m for m in self.sent() if m["type"] == "read_pane"]
+        self.assertEqual(reads[0]["pane_id"], "w1:p1")
+        self.assertNotIn("host", reads[0])
+
+
 if __name__ == "__main__":
     unittest.main()

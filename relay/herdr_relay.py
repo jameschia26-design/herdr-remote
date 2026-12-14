@@ -337,14 +337,22 @@ question_panes = {}
 question_probe_status = {}
 _question_probe_tick = 0
 event_queue = asyncio.Queue()
+# Every map below is keyed by `pane_key(host, pane_id)` -- see that function. herdr numbers panes
+# per machine, so `w1:p2` names a pane on this host and a different one on every HERDR_REMOTES
+# target, and a map keyed by the bare id let the two evict each other: the same id as a shell on
+# the other host cleared a blocked agent's fingerprint every poll (so the push repeated), and a
+# shell record could evict an agent's cache entry.
+#
+# (host, pane_id) -> the SSH target herdr's own commands need, None for this host.
 pane_remote_map = {}
-# pane_id -> the raw agent_session ref herdr reports (kind id|path + value). Kept server-side
-# rather than broadcast: it is the transcript lookup key, and no client needs to know a session
-# uuid to ask for that pane's history.
+# (host, pane_id) -> the raw agent_session ref herdr reports (kind id|path + value). Kept
+# server-side rather than broadcast: it is the transcript lookup key, and no client needs to know a
+# session uuid to ask for that pane's history.
 pane_session_map = {}
+# The set of keys with a pane behind them, host-qualified like the maps.
 known_panes = set()
-# pane_id -> the record broadcast for a non-agent pane. Separate from agent_cache because the
-# handlers need to tell the two apart: a shell pane has no question to detect, no approval to
+# (host, pane_id) -> the record broadcast for a non-agent pane. Separate from agent_cache because
+# the handlers need to tell the two apart: a shell pane has no question to detect, no approval to
 # match and no `agent focus` to call.
 shell_pane_map = {}
 agent_cache = {}
@@ -810,9 +818,56 @@ def _activity_mark_dirty():
     _activity_flush_task = loop.create_task(_activity_flush_later())
 
 
-def pane_host(pane_id):
-    """The host label a pane belongs to, from what the poll already recorded. The ledger's key half."""
-    return pane_remote_map.get(pane_id) or "local"
+def pane_key(host, pane_id):
+    """The one identity every per-pane map uses: (host label, pane id).
+
+    herdr numbers its panes per machine -- `w1:p2` exists on this host and on every HERDR_REMOTES
+    target -- so the bare id is not unique across what this relay polls. Every per-pane map and
+    every lookup goes through this one function, which is what stops a bare pane_id from being able
+    to address another host's pane at all.
+    """
+    return (host or "local", pane_id)
+
+
+def pane_keys(pane_id):
+    """Every known key carrying this bare id. Two means the id alone is ambiguous."""
+    return [key for key in known_panes if key[1] == pane_id]
+
+
+def pane_target(key):
+    """The `host` field a pane-targeted reply echoes, when it is not this machine's.
+
+    Absent means local on the wire in both directions, so a reply for a local pane stays exactly
+    what it was before the field existed -- old clients keep parsing it, and tests that pin a
+    reply's shape do not have to know about a host they never see.
+    """
+    return {"host": key[0]} if key[0] != "local" else {}
+
+
+def resolve_pane(msg):
+    """(key, error) for a pane-targeted client message.
+
+    `host` is optional on the wire and means this machine when absent or empty, so a client written
+    before the field existed keeps working. Without it, a pane_id that names panes on two hosts is
+    refused rather than guessed at: a keystroke delivered to the wrong machine is worse than a
+    refusal the client can retry with the host it meant.
+    """
+    pane_id = msg.get("pane_id")
+    if not isinstance(pane_id, str) or not pane_id:
+        return None, "unknown pane_id"
+    host = msg.get("host") or ""
+    if host:
+        key = pane_key(host, pane_id)
+        if key not in known_panes:
+            return None, f"unknown pane_id on {host}"
+        return key, None
+    keys = pane_keys(pane_id)
+    if not keys:
+        return None, "unknown pane_id"
+    if len(keys) > 1:
+        hosts = ", ".join(sorted(key[0] for key in keys))
+        return None, f"pane_id {pane_id} exists on several hosts ({hosts}); send host"
+    return keys[0], None
 
 
 def activity_ensure(host, pane_id):
@@ -839,15 +894,15 @@ def activity_note_active(host, pane_id):
     _activity_mark_dirty()
 
 
-def activity_note_seen(pane_id):
+def activity_note_seen(pane_id, host="local"):
     """A client opened or drove this pane. Clears its unread state by construction.
 
     Unknown panes are ignored rather than seeded: a client naming a pane the relay has never listed
     would otherwise grow the file by one entry per bogus id.
     """
-    if not pane_id or pane_id not in known_panes:
+    key = pane_key(host, pane_id)
+    if not pane_id or key not in known_panes:
         return
-    key = (pane_host(pane_id), pane_id)
     held = pane_activity.get(key)
     now = time.time()
     pane_activity[key] = {"active_at": held["active_at"] if held else now, "seen_at": now}
@@ -1190,7 +1245,7 @@ def upload_ssh(remote, script, stdin_path, timeout=UPLOAD_SSH_TIMEOUT, windows=N
     return proc.returncode, proc.stdout
 
 
-def store_upload(spool_path, pane_id, name):
+def store_upload(spool_path, pane_id, name, host="local"):
     """Put a finished spool file where the pane's agent can read it, and record the folder. BLOCKING.
 
     Returns the absolute path on the agent's machine. The folder follows the pane's agent session
@@ -1199,10 +1254,12 @@ def store_upload(spool_path, pane_id, name):
     panes for ended ones. Raises OSError when the remote write fails.
 
     The ref and the session come from pane_refs_by_host, the read the sweep compares against, so
-    the folder's name, the ledger's `ref` and its `session` all describe one `pane list`.
+    the folder's name, the ledger's `ref` and its `session` all describe one `pane list`. `host` is
+    the machine the pane is on, resolved by the caller from the one pane id it was given: the bare
+    id is not enough to pick a machine, and this is what keeps `w1:p1`'s folder on its own host.
     """
-    remote = pane_remote_map.get(pane_id)
-    session, refs = pane_refs_by_host.get(pane_host(pane_id), (active_session_for(remote), {}))
+    remote = None if host == "local" else host
+    session, refs = pane_refs_by_host.get(host, (active_session_for(remote), {}))
     ref = refs.get(pane_id)
     folder = uploads.folder_for_key(pane_id, ref)
     name = uploads.stored_name(uploads.clean_name(name), secrets.token_hex(4))
@@ -1547,8 +1604,62 @@ def project_name(cwd):
     return re.split(r"[\\/]", (cwd or "").rstrip("\\/"))[-1]
 
 
-def list_panes_from_host(remote=None):
-    """One `pane list`, split into (agents, shell panes).
+class PaneRead:
+    """One `pane list` read: its records, and the host-level facts a poll records from it.
+
+    Separate from the records because it must survive the trip back from the worker thread that
+    made the read: the listing itself writes no module state (see read_panes_from_host), so what the
+    read learned about the HOST -- did it answer, which session did it answer under, which refs did
+    it carry -- travels with it and is registered by the poll that still has a generation to check.
+    """
+
+    __slots__ = ("host", "remote", "agents", "shells", "refs", "session", "ok", "detail")
+
+    def __init__(self, host, remote, agents, shells, refs, session, ok):
+        self.host, self.remote = host, remote
+        self.agents, self.shells = agents, shells
+        self.refs, self.session, self.ok = refs, session, ok
+        self.detail = ""
+
+
+def register_pane_read(read):
+    """Record what a pure read says about its host: answered, under which session, with which refs.
+
+    Host-keyed, never pane-keyed, so a read for one machine cannot touch another's rows. A read the
+    retry backoff skipped (ok is None) records nothing: it is not evidence about the host either way.
+    """
+    if read.ok is None:
+        return
+    if not read.ok:
+        # Logged once per failure streak, not once per poll: a host that is down for an hour would
+        # otherwise write this every ten seconds, and the transition is the information.
+        if read.remote and pane_list_ok.get(read.host) is not False:
+            log.warning("pane list failed on %s: %s", read.remote, read.detail[:300] or "no detail")
+        pane_list_ok[read.host] = False
+        if read.remote:
+            host_retry_at[read.remote] = time.monotonic() + HOST_RETRY_SECONDS
+        return
+    pane_list_ok[read.host] = True
+    host_retry_at.pop(read.remote, None)
+    # A switch that landed mid-read leaves no way to know which session herdr answered for, so the
+    # host keeps its previous pair rather than record one that may belong to the other session.
+    if read.session == active_session_for(read.remote):
+        pane_refs_by_host[read.host] = (read.session, dict(read.refs))
+    else:
+        read.detail = "a session switch overtook the read"
+
+
+def read_panes_from_host(remote=None):
+    """One `pane list`, split into (agents, shell panes), with what it says about the host.
+
+    PURE: writes no module state, pane-keyed or otherwise. Every write a listing used to make --
+    pane_session_map, pane_list_ok, pane_refs_by_host -- now happens in the poll's own thread after
+    a generation check, because a listing captured before a session switch must not be able to
+    repopulate a map that reset_pane_state just cleared. The session ref a pane needs for `history`
+    rides on its record as `_session_ref`, which update_pane_maps moves into pane_session_map and
+    strips before anything is broadcast.
+
+    What the host reported travels back in the PaneRead, never into a map from here.
 
     Split here rather than in two functions because the CLI call is the expensive part -- 12ms
     locally, a full SSH round trip remotely -- and the poll runs it every POLL_INTERVAL.
@@ -1562,15 +1673,16 @@ def list_panes_from_host(remote=None):
     interleaving away, so each record keeps its index in the list it came from. Per host, since a
     client only ever compares panes within one tab of one machine.
     """
+    host_label = remote or "local"
     if remote and time.monotonic() < host_retry_at.get(remote, 0):
-        return [], []
+        # Skipped by the backoff, which is not a failed read: ok is None so nothing is recorded.
+        return PaneRead(host_label, remote, [], [], {}, None, None)
     session_at_read = active_session_for(remote)
     # run_herdr_result, not run_herdr: on failure this path needs the child's stderr. Without it a
     # remote host that stopped answering said only "no panes", from a relay that had the real error
     # in hand and dropped it.
     proc = run_herdr_result("pane", "list", remote=remote)
     raw = (proc.stdout or "").strip()
-    host_label = remote or "local"
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -1581,17 +1693,10 @@ def list_panes_from_host(remote=None):
     result = data.get("result") if isinstance(data, dict) and "error" not in data else None
     panes = result.get("panes") if isinstance(result, dict) else None
     if not isinstance(panes, list):
-        # Logged once per failure streak, not once per poll: a host that is down for an hour would
-        # otherwise write this every ten seconds, and the transition is the information.
-        if remote and pane_list_ok.get(host_label) is not False:
-            detail = (proc.stderr or raw or "").strip().replace("\n", " ")
-            log.warning("pane list failed on %s: %s", remote, detail[:300] or f"exit {proc.returncode}")
-        pane_list_ok[host_label] = False
-        if remote:
-            host_retry_at[remote] = time.monotonic() + HOST_RETRY_SECONDS
-        return [], []
-    pane_list_ok[host_label] = True
-    host_retry_at.pop(remote, None)
+        detail = (proc.stderr or raw or "").strip().replace("\n", " ")
+        read = PaneRead(host_label, remote, [], [], {}, session_at_read, False)
+        read.detail = detail or f"exit {proc.returncode}"
+        return read
     refs = {}
     workspace_labels = get_workspace_labels(remote=remote) if panes else {}
     agent_names = get_agent_names(remote=remote) if panes else {}
@@ -1614,10 +1719,6 @@ def list_panes_from_host(remote=None):
             continue
         session = pane_session_ref(p)
         refs[p["pane_id"]] = uploads.ref_key(session)
-        if session:
-            pane_session_map[p["pane_id"]] = session
-        else:
-            pane_session_map.pop(p["pane_id"], None)
         # `scroll` says what a scrollback read could ever yield: an agent on the alternate screen
         # reports max_offset_from_bottom 0 (verified across every agent pane on this host), so a
         # client can tell "nothing behind the viewport, don't offer to load older" from "there are
@@ -1655,13 +1756,18 @@ def list_panes_from_host(remote=None):
             # groups panes by tab has no other way back to the order on screen.
             "order": order,
             # Whether this pane names a transcript at all -- the client's cue for offering a
-            # history view. The ref itself stays in pane_session_map.
+            # history view. The ref itself goes to update_pane_maps, which is the only writer of
+            # pane_session_map and strips this key before the record is broadcast.
             "has_session": session is not None,
+            "_session_ref": session,
         })
-    # A switch that landed mid-read leaves no way to know which session herdr answered for.
-    if active_session_for(remote) == session_at_read:
-        pane_refs_by_host[host_label] = (session_at_read, refs)
-    return agents, shells
+    return PaneRead(host_label, remote, agents, shells, refs, session_at_read, True)
+
+
+def list_panes_from_host(remote=None):
+    """The records from one `pane list` read, and nothing else. Writes no module state."""
+    read = read_panes_from_host(remote=remote)
+    return read.agents, read.shells
 
 
 def pane_process(pane_id, remote=None):
@@ -1774,11 +1880,19 @@ def get_agents_from_host(remote=None):
 
 
 def get_all_panes():
-    agents, shells = list_panes_from_host(remote=None)
-    for remote in REMOTES:
-        more_agents, more_shells = list_panes_from_host(remote=remote)
-        agents.extend(more_agents)
-        shells.extend(more_shells)
+    """Every host's panes for one poll, and the host-level read state recorded on the way.
+
+    BLOCKING, one CLI call (an SSH round trip remotely) per host. The records are pure; registering
+    the read is host-keyed only, so nothing pane-keyed is written before the poll's generation
+    check. Callers that only need records use list_panes_from_host.
+    """
+    agents, shells = [], []
+    reads = [read_panes_from_host(remote=None)]
+    reads += [read_panes_from_host(remote=remote) for remote in REMOTES]
+    for read in reads:
+        register_pane_read(read)
+        agents.extend(read.agents)
+        shells.extend(read.shells)
     return agents, shells
 
 
@@ -1818,64 +1932,80 @@ def update_pane_maps(agents, shells=()):
     `shells` defaults to empty so a caller that only has agents cannot accidentally evict every
     shell pane through the stale sweep below -- passing nothing means "no opinion", not "there
     are none". Callers that list both pass both.
+
+    The ONLY writer of the pane-keyed maps: a listing cannot touch them (see read_panes_from_host),
+    so a stale read has nothing to write and everything here runs behind the poll's generation
+    check. Every key comes from pane_key(), which is what keeps one host's `w1:p2` off the other's.
     """
-    current_pane_ids = {agent["pane_id"] for agent in agents}
+    current_keys = {pane_key(a.get("host"), a["pane_id"]) for a in agents}
     if shells:
-        current_pane_ids |= {pane["pane_id"] for pane in shells}
+        current_keys |= {pane_key(p.get("host"), p["pane_id"]) for p in shells}
     else:
         # No shell list means the caller has no opinion about shell panes, not that there are
         # none -- keep the ones already known instead of sweeping every one of them as stale.
-        current_pane_ids |= set(shell_pane_map)
+        current_keys |= set(shell_pane_map)
     for agent in agents:
         pane_id = agent["pane_id"]
-        pane_remote_map[pane_id] = agent.get("remote")
-        known_panes.add(pane_id)
-        agent_cache[pane_id] = agent
+        key = pane_key(agent.get("host"), pane_id)
+        pane_remote_map[key] = agent.get("remote")
+        known_panes.add(key)
+        agent_cache[key] = agent
+        # The ref the listing carried (see read_panes_from_host), moved into the map here and taken
+        # off the record so it is not broadcast: it is a transcript uuid, not client data. Absent
+        # means the caller built the record by hand, and then the existing ref is left alone.
+        if "_session_ref" in agent:
+            session = agent.pop("_session_ref")
+            if session:
+                pane_session_map[key] = session
+            else:
+                pane_session_map.pop(key, None)
         # A pane can be a shell and later an agent: `pi` typed into a new tab's shell is exactly
         # that. The stale sweep below cannot catch it, because the pane is still in
         # current_pane_ids -- so the respond handler would take the shell branch and skip the
         # prompt_id guard, typing an approval answer into the menu as raw text plus Enter instead
         # of answering it. Evict on sight of the harness, not on disappearance.
-        shell_pane_map.pop(pane_id, None)
+        shell_pane_map.pop(key, None)
         activity_ensure(agent.get("host", "local"), pane_id)
     for pane in shells:
         pane_id = pane["pane_id"]
-        pane_remote_map[pane_id] = pane.get("remote")
-        known_panes.add(pane_id)
-        shell_pane_map[pane_id] = pane
+        key = pane_key(pane.get("host"), pane_id)
+        pane_remote_map[key] = pane.get("remote")
+        known_panes.add(key)
+        shell_pane_map[key] = pane
         # The mirror image of the pop above, and for the same reason: this pane is still here, so
         # the stale sweep below cannot see it, but it no longer reports a harness. Its session ref
         # and cached agent record were earned by the harness that has gone -- kept, the history
         # handler serves a transcript for a pane that no longer runs it, and every reader of
         # agent_cache believes an agent is in front. Evict on sight, same as the side above.
-        pane_session_map.pop(pane_id, None)
-        agent_cache.pop(pane_id, None)
+        pane_session_map.pop(key, None)
+        agent_cache.pop(key, None)
         # Same rule for the two records that decide whether a later block is a NEW notification:
         # a fingerprint kept across the shell flip makes the next block in this pane id look like
         # an update, so the poll re-broadcasts it and skips the web push -- nobody is told.
-        last_blocked_prompts.pop(pane_id, None)
+        last_blocked_prompts.pop(key, None)
         # last_statuses has no reader left (grep: only written and cleared), so dropping it changes
         # no behaviour today; it goes because it is the same stale record class as the two above,
         # and a future reader must not inherit a status from the harness that has gone.
-        last_statuses.pop(pane_id, None)
+        last_statuses.pop(key, None)
         activity_ensure(pane.get("host", "local"), pane_id)
     activity_note_statuses(agents)
 
-    stale = known_panes - current_pane_ids
+    stale = known_panes - current_keys
     if stale:
         known_panes.difference_update(stale)
-        for pane_id in stale:
-            # Before pane_remote_map loses the pane, since that map is what names its host. Reusing
-            # this sweep rather than reconciling the ledger separately is deliberate: the guard on
-            # `shells` above already decides when the caller has a full enough picture to forget
-            # anything, and a second policy beside it would be a second thing to keep true.
-            activity_forget(pane_host(pane_id), pane_id)
-            pane_remote_map.pop(pane_id, None)
-            pane_session_map.pop(pane_id, None)
-            last_statuses.pop(pane_id, None)
-            last_blocked_prompts.pop(pane_id, None)
-            agent_cache.pop(pane_id, None)
-            shell_pane_map.pop(pane_id, None)
+        for key in stale:
+            # The key names its own host, so the ledger entry is forgotten without a lookup that
+            # the pops below would have to precede. Reusing this sweep rather than reconciling the
+            # ledger separately is deliberate: the guard on `shells` above already decides when the
+            # caller has a full enough picture to forget anything, and a second policy beside it
+            # would be a second thing to keep true.
+            activity_forget(key[0], key[1])
+            pane_remote_map.pop(key, None)
+            pane_session_map.pop(key, None)
+            last_statuses.pop(key, None)
+            last_blocked_prompts.pop(key, None)
+            agent_cache.pop(key, None)
+            shell_pane_map.pop(key, None)
     # Last, so the records carry whatever this call just seeded or bumped.
     stamp_activity(agents)
     stamp_activity(shells)
@@ -3108,7 +3238,7 @@ async def broadcast(msg):
         log.debug("Removed %d dead client(s)", len(dead))
     clients.difference_update(dead)
 
-async def rebroadcast_blocked(pane_id, remote=None):
+async def rebroadcast_blocked(pane_id, host="local", remote=None):
     """Push the pane's question again, now, instead of waiting out the poll.
 
     A toggle changes one character on screen. The poll would carry it within POLL_INTERVAL, but
@@ -3121,7 +3251,7 @@ async def rebroadcast_blocked(pane_id, remote=None):
     last_blocked_prompts is updated here too, so _poll_once sees this state as already announced
     and does not re-fire the web push for it.
     """
-    cached = agent_cache.get(pane_id, {})
+    cached = agent_cache.get(pane_key(host, pane_id), {})
     content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
     message = blocked_message(
         pane_id,
@@ -3131,7 +3261,7 @@ async def rebroadcast_blocked(pane_id, remote=None):
         content,
     )
     message["update"] = True
-    last_blocked_prompts[pane_id] = (
+    last_blocked_prompts[pane_key(host, pane_id)] = (
         message["prompt_id"], tuple(message["selected_options"]), message["prompt"],
     )
     await broadcast(message)
@@ -3303,38 +3433,52 @@ async def _poll_once():
         global _upload_expired_at, _upload_spool_cleared
         gen = POLL_GENERATION
         if UPLOADS_ENABLED and not _upload_spool_cleared:
-            # Before get_all_panes, while known_panes is still empty and no upload can start.
-            _upload_spool_cleared = True
+            # Before get_all_panes, while known_panes is still empty and no upload can start. The
+            # flag is claimed only once the await is done and still current: a switch that landed
+            # mid-clear leaves the next poll to run it again, rather than a half-cleared spool
+            # nobody revisits.
             await asyncio.to_thread(clear_upload_spool)
+            if gen != POLL_GENERATION:
+                return
+            _upload_spool_cleared = True
         agents, shells = await asyncio.to_thread(get_all_panes)
         # Before update_pane_maps and before the snapshot, so the activity ledger, the clients and
         # the blocked branch below all see one status for the pane rather than three.
         probed = await asyncio.to_thread(probe_idle_questions, agents)
+        if gen != POLL_GENERATION:
+            # A session switch landed while the listings (and the probe) were in flight. Refuse the
+            # stale listing BEFORE anything is promoted, mutated or broadcast: the probe's own state
+            # (question_panes, question_probe_status) is keyed by (host, pane_id) and survives a
+            # switch, but a stale promotion of a pane it thinks is blocked must not be announced.
+            return
         for a in agents:
             if (a.get("host", "local"), a["pane_id"]) in probed:
                 a["status"] = "blocked"
-        if gen != POLL_GENERATION:
-            # A session switch landed while the listings (and the probe) were in flight. Refuse the
-            # stale listing BEFORE update_pane_maps, which would otherwise repopulate the
-            # session-local maps reset_pane_state just cleared and route commands to the old
-            # session's agent. The later checks stay: a switch can land after this point too.
-            return
         update_pane_maps(agents, shells)
         # Always broadcast (even empty list) so clients stay in sync
         spaces = await asyncio.to_thread(refresh_spaces)
+        if gen != POLL_GENERATION:
+            return          # a switch landed; this snapshot is stale
         await broadcast(
             {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
              "hosts": host_health(), **upload_advert()})
         if gen != POLL_GENERATION:
             return          # a switch landed; this snapshot is stale
         for a in agents:
+            if gen != POLL_GENERATION:
+                return      # an await in the previous iteration let a switch in
             pid, status = a["pane_id"], a["status"]
+            key = pane_key(a.get("host"), pid)
             if status == "blocked":
                 # The probe has already read a promoted pane; reading it again here would double
                 # the cost of the one case this exists for.
-                content = probed.get((a.get("host", "local"), pid))
+                content = probed.get(key)
                 if content is None:
                     content = await asyncio.to_thread(read_pane, pid, remote=a.get("remote"))
+                    if gen != POLL_GENERATION:
+                        # The read is the last await before anything observable: a switch that
+                        # landed during it must not turn into a notification for the old session.
+                        return
                 message = blocked_message(
                     pid,
                     a["agent"],
@@ -3347,7 +3491,7 @@ async def _poll_once():
                     tuple(message["selected_options"]),
                     message["prompt"],
                 )
-                previous = last_blocked_prompts.get(pid)
+                previous = last_blocked_prompts.get(key)
                 if previous != fingerprint:
                     # A blocked pane whose TUI animates (spinners, elapsed timers) repaints
                     # its captured content every poll, so question_prompt_id -- and this
@@ -3358,7 +3502,7 @@ async def _poll_once():
                     # cleared the moment the pane leaves `blocked` (see the else branch), so
                     # `previous is not None` means "already announced this block".
                     message["update"] = previous is not None
-                    last_blocked_prompts[pid] = fingerprint
+                    last_blocked_prompts[key] = fingerprint
                     log.info("Blocked (poll) pane=%s update=%s", pid, message["update"])
                     await broadcast(message)
                     # Clients still need every re-broadcast (the prompt_id they must echo back
@@ -3367,7 +3511,7 @@ async def _poll_once():
                         await send_web_push(
                             title=f"\U0001f411 {a['project']} blocked",
                             body=content[:120],
-                            url=f"/?pane={pid}",
+                            url=f"/?pane={pid}&host={key[0]}",
                         )
                     if gen != POLL_GENERATION:
                         return
@@ -3386,8 +3530,8 @@ async def _poll_once():
                 # The stale notification is not left forever. It carries tag "herdr-blocked", so
                 # the next block replaces it in place, and tapping it closes it. That is a far
                 # smaller cost than losing the channel.
-                last_blocked_prompts.pop(pid, None)
-            last_statuses[pid] = status
+                last_blocked_prompts.pop(key, None)
+            last_statuses[key] = status
         # Last, so no SSH call here delays the snapshot or a blocked prompt, and behind every
         # generation check above: a poll a session_switch overtook returns before it gets here.
         # The hour is claimed only here, so an overtaken first poll still leaves the forced sweep
@@ -3411,24 +3555,29 @@ async def event_push():
             continue
         gen = POLL_GENERATION
         pane_id = event.get("pane_id", "")
+        host = event.get("host", "local") or "local"
+        key = pane_key(host, pane_id)
         update = None
         if pane_id and event.get("type") == "agent_event":
             update = complete_agent_update_message(
                 event,
-                current=agent_cache.get(pane_id),
+                current=agent_cache.get(key),
                 local_hostname=socket.gethostname(),
             )
             if update is None:
                 continue
         agent_data = update["agent"] if update else event
         status = agent_data.get("status", "")
-        host = agent_data.get("host", "local")
-        event_remote = pane_remote_map.get(pane_id)
+        host = agent_data.get("host", "local") or "local"
+        key = pane_key(host, pane_id)
+        # Host-qualified: an event for `w1:p2` on one host must read and write only that pane, not
+        # the same id on the other machine.
+        event_remote = pane_remote_map.get(key)
 
         if pane_id and event.get("type") == "agent_event":
             agents, shells = await asyncio.to_thread(get_all_panes)
             if status == "blocked" and not any(
-                agent["pane_id"] == pane_id for agent in agents
+                pane_key(agent.get("host"), agent["pane_id"]) == key for agent in agents
             ):
                 agents.append({
                     "pane_id": pane_id,
@@ -3443,12 +3592,12 @@ async def event_push():
             await broadcast({"type": "agents", "agents": agents, "panes": shells})
             if gen != POLL_GENERATION:
                 continue        # a switch landed; this event is stale
-            agent_cache[pane_id] = {**agent_cache.get(pane_id, {}), **agent_data}
+            agent_cache[key] = {**agent_cache.get(key, {}), **agent_data}
             if status != "blocked":
                 await broadcast(update)
 
         if status == "blocked" and pane_id:
-            remote = pane_remote_map.get(pane_id)
+            remote = pane_remote_map.get(key)
             if remote or host == "local":
                 content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
             else:
@@ -3476,9 +3625,9 @@ async def event_push():
             # since the plugin's event beats the poll whenever it fires at all, the
             # notification was lost exactly when the fast path worked. Push here, on the same
             # one-shot rule the poll uses: announce a new block, stay quiet for a re-broadcast.
-            previous = last_blocked_prompts.get(pane_id)
+            previous = last_blocked_prompts.get(key)
             message["update"] = previous is not None
-            last_blocked_prompts[pane_id] = (
+            last_blocked_prompts[key] = (
                 message["prompt_id"],
                 tuple(message["selected_options"]),
                 message["prompt"],
@@ -3489,7 +3638,7 @@ async def event_push():
                 await send_web_push(
                     title=f"\U0001f411 {agent_data.get('project', '')} blocked",
                     body=(content or agent_data.get("prompt", ""))[:120],
-                    url=f"/?pane={pane_id}",
+                    url=f"/?pane={pane_id}&host={key[0]}",
                 )
 
 
@@ -3863,15 +4012,15 @@ async def refuse_upload(ws, slot, upload_id, error):
 
 def upload_start_error(slot, msg):
     """Why this `upload_start` cannot begin, or None."""
-    pane_id, size = msg.get("pane_id"), msg.get("size")
+    size = msg.get("size")
     if not UPLOADS_ENABLED:
         return "uploads are turned off on this relay"
     if not uploads.valid_upload_id(msg.get("upload_id")):
         return "invalid upload_id"
     if slot["upload"] is not None:
         return "another upload is in progress"
-    if not isinstance(pane_id, str) or pane_id not in known_panes:
-        return f"unknown pane {pane_id}"
+    if resolve_pane(msg)[0] is None:
+        return f"unknown pane {msg.get('pane_id')}"
     if isinstance(size, bool) or not isinstance(size, int) or size < 0:
         return "invalid size"
     if size > UPLOAD_MAX_BYTES:
@@ -3891,8 +4040,9 @@ async def start_upload(ws, slot, msg):
         log.warning("Upload %s: could not create a spool file: %s", upload_id, exc)
         await refuse_upload(ws, slot, upload_id, "could not start the upload")
         return
+    key, _error = resolve_pane(msg)
     upload = {
-        "id": upload_id, "pane_id": msg["pane_id"], "name": msg.get("name"),
+        "id": upload_id, "pane_id": msg["pane_id"], "host": key[0], "name": msg.get("name"),
         "size": msg["size"], "received": 0, "seq": 0, "spool": spool,
         "timer": None, "armed": 0,
     }
@@ -3958,16 +4108,21 @@ async def finish_upload(ws, slot, msg, ip, device):
         log.warning("Upload %s: spool holds %s bytes, %d declared", upload_id, on_disk, upload["size"])
         await refuse_upload(ws, slot, upload_id, "upload incomplete")
         return
+    # The host the client resolved at upload_start, so a same-named pane on the other machine
+    # cannot claim this file.
+    host = upload["host"]
     # Checked again because the pane may have closed while the chunks were arriving, and a file
     # placed for a pane that is gone would sit in a folder no sweep ties to a live session.
-    if pane_id not in known_panes:
+    if pane_key(host, pane_id) not in known_panes:
         await refuse_upload(ws, slot, upload_id, f"pane {pane_id} is gone")
         return
     try:
         # Queued rather than refused: the client has already sent the bytes, and the wait is the
         # one ahead of it finishing. The idle timer is paused above, so waiting cannot drop it.
         async with _upload_store_slots:
-            path = await asyncio.to_thread(store_upload, upload["spool"], pane_id, upload["name"])
+            path = await asyncio.to_thread(
+                store_upload, upload["spool"], pane_id, upload["name"], host
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         log.warning("Upload %s for pane %s failed: %s", upload_id, pane_id, exc)
         await refuse_upload(ws, slot, upload_id, "could not store the file")
@@ -4044,9 +4199,11 @@ async def handle_client(ws):
             # state (see SEEN_ON). Ahead of validation too: a client that named a known pane did
             # look at it, whatever the rest of the message turns out to be.
             if msg_type in SEEN_ON:
-                activity_note_seen(msg.get("pane_id", ""))
+                seen_key, _seen_error = resolve_pane(msg)
+                if seen_key:
+                    activity_note_seen(seen_key[1], seen_key[0])
             if msg_type == "question_toggle":
-                pane_id = msg["pane_id"]
+                pane_id = msg.get("pane_id")
                 option = msg.get("option", "")
                 # Every refusal on this path carries `scope` and `option`. A client ticks the
                 # button the moment it is tapped -- it has to, a round trip is too long to leave
@@ -4059,21 +4216,22 @@ async def handle_client(ws):
                         "scope": "question_toggle", "pane_id": pane_id, "option": option,
                     })
 
-                if pane_id not in known_panes or not option:
-                    await ws.send(toggle_error("invalid question option"))
+                key, pane_error = resolve_pane(msg)
+                if key is None or not option:
+                    await ws.send(toggle_error(pane_error or "invalid question option"))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 if not await asyncio.to_thread(
                     prompt_matches, pane_id, msg.get("prompt_id", ""), remote=remote
                 ):
                     await ws.send(toggle_error("question changed; refresh and try again"))
-                    await rebroadcast_blocked(pane_id, remote=remote)
+                    await rebroadcast_blocked(pane_id, key[0], remote)
                     continue
                 if not await asyncio.to_thread(toggle_question_option, pane_id, option, remote=remote):
                     await ws.send(toggle_error("question option toggle failed"))
-                await rebroadcast_blocked(pane_id, remote=remote)
+                await rebroadcast_blocked(pane_id, key[0], remote)
             elif msg_type == "question_submit":
-                pane_id = msg["pane_id"]
+                pane_id = msg.get("pane_id")
 
                 def submit_error(message):
                     return json.dumps({
@@ -4081,21 +4239,22 @@ async def handle_client(ws):
                         "scope": "question_submit", "pane_id": pane_id,
                     })
 
-                if pane_id not in known_panes:
-                    await ws.send(submit_error("unknown pane_id"))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(submit_error(pane_error))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 if not await asyncio.to_thread(
                     prompt_matches, pane_id, msg.get("prompt_id", ""), remote=remote
                 ):
                     await ws.send(submit_error("question changed; refresh and try again"))
-                    await rebroadcast_blocked(pane_id, remote=remote)
+                    await rebroadcast_blocked(pane_id, key[0], remote)
                     continue
                 if not await asyncio.to_thread(submit_multi_question, pane_id, remote=remote):
                     await ws.send(submit_error("question submission failed"))
-                    await rebroadcast_blocked(pane_id, remote=remote)
+                    await rebroadcast_blocked(pane_id, key[0], remote)
             elif msg_type == "respond":
-                pane_id = msg["pane_id"]
+                pane_id = msg.get("pane_id")
                 request_id = msg.get("request_id")
 
                 def command_error(message):
@@ -4107,15 +4266,16 @@ async def handle_client(ws):
                         response["request_id"] = request_id
                     return response
 
-                if pane_id not in known_panes:
-                    await ws.send(json.dumps(command_error("unknown pane_id")))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(json.dumps(command_error(pane_error)))
                     continue
                 text = msg.get("text", "").strip()
                 if not text or len(text) > 1000:
                     await ws.send(json.dumps(command_error("response empty or too long")))
                     continue
-                remote = pane_remote_map.get(pane_id)
-                if pane_id in shell_pane_map:
+                remote = pane_remote_map.get(key)
+                if key in shell_pane_map:
                     # A shell pane has no question to detect, no approval options to match and no
                     # harness to refuse a bad answer: the text IS a command and Enter runs it.
                     # That is what HERDR_SHELL_PANES buys and why it is off by default. The
@@ -4250,10 +4410,11 @@ async def handle_client(ws):
                 if event_ids_are_safe(msg):
                     event_queue.put_nowait(msg)
             elif msg_type == "read_pane":
-                pane_id = msg["pane_id"]
-                if pane_id not in known_panes:
-                    await ws.send(json.dumps({"type": "error", "message": "unknown pane_id"}))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(json.dumps({"type": "error", "message": pane_error}))
                     continue
+                pane_id = key[1]
                 read_format = msg.get("format", "text")
                 if read_format not in {"text", "ansi"}:
                     await ws.send(json.dumps({"type": "error", "message": "invalid pane read format"}))
@@ -4275,13 +4436,16 @@ async def handle_client(ws):
                 if read_source not in READ_SOURCES:
                     await ws.send(json.dumps({"type": "error", "message": "invalid pane read source"}))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 content = await asyncio.to_thread(
                     run_herdr,
                     "pane", "read", pane_id, "--lines", str(lines), "--source", read_source,
                     "--format", read_format, remote=remote
                 )
-                reply = {"type": "pane_content", "pane_id": pane_id, "content": content}
+                # Host on every reply: a client keys its panes by (host, id), so a reply without
+                # one could only be attributed by guessing.
+                reply = {"type": "pane_content", "pane_id": pane_id, "content": content,
+                         **pane_target(key)}
                 if msg.get("process"):
                     # One extra CLI call, so it is asked for rather than always sent: a client
                     # wants it when it OPENS a pane, not on every mirror refresh.
@@ -4290,10 +4454,11 @@ async def handle_client(ws):
                     )
                 await ws.send(json.dumps(reply))
             elif msg_type == "get_history":
-                pane_id = msg["pane_id"]
-                if pane_id not in known_panes:
-                    await ws.send(json.dumps({"type": "error", "message": "unknown pane_id"}))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(json.dumps({"type": "error", "message": pane_error}))
                     continue
+                pane_id = key[1]
                 # History comes from the agent's own transcript, not from the terminal: an agent
                 # TUI runs on the alternate screen, so herdr kept no scrollback for it, and the
                 # one read that does reach older rows costs ~31ms per line and scrolls the
@@ -4312,14 +4477,14 @@ async def handle_client(ws):
                 if before is not None and not isinstance(before, str):
                     await ws.send(json.dumps({"type": "error", "message": "invalid history cursor"}))
                     continue
-                remote = pane_remote_map.get(pane_id)
-                pane = agent_cache.get(pane_id) or {}
+                remote = pane_remote_map.get(key)
+                pane = agent_cache.get(key) or {}
                 # Off the event loop: a cold read of the biggest transcript on this machine (33MB)
                 # measured 0.29s, and a remote one is an SSH round trip. Neighbouring handlers
                 # block the loop on their subprocess; this one is too slow to join them.
                 body = await asyncio.to_thread(
                     transcript.history,
-                    pane_session_map.get(pane_id),
+                    pane_session_map.get(key),
                     remote=remote,
                     limit=limit,
                     before=before or None,
@@ -4329,7 +4494,7 @@ async def handle_client(ws):
                     remote_runner=transcript_ssh,
                     log=log,
                 )
-                reply = {"type": "history", "pane_id": pane_id, **body}
+                reply = {"type": "history", "pane_id": pane_id, **pane_target(key), **body}
                 # The client has two readers for one reply: the conversation panel, and the block
                 # that pages older turns in above a one-screen pane's terminal rows. Which one asked
                 # comes back with the answer rather than being guessed from what is open.
@@ -4337,7 +4502,7 @@ async def handle_client(ws):
                     reply["for"] = msg["for"]
                 await ws.send(json.dumps(reply))
             elif msg_type == "send_keys":
-                pane_id = msg["pane_id"]
+                pane_id = msg.get("pane_id")
                 request_id = msg.get("request_id")
 
                 def command_error(message):
@@ -4346,8 +4511,9 @@ async def handle_client(ws):
                         response["request_id"] = request_id
                     return response
 
-                if pane_id not in known_panes:
-                    await ws.send(json.dumps(command_error("unknown pane_id")))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(json.dumps(command_error(pane_error)))
                     continue
                 keys = msg.get("keys", [])
                 if not isinstance(keys, list) or not keys:
@@ -4366,7 +4532,7 @@ async def handle_client(ws):
                     await ws.send(json.dumps(
                         command_error(f"keys contain disallowed values: {detail}")))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
                 menu = detect_approval_options(content) or detect_numbered_options(content)
                 digits = any(key.isdigit() for key in keys)
@@ -4416,7 +4582,7 @@ async def handle_client(ws):
                     response["request_id"] = request_id
                 await ws.send(json.dumps(response))
             elif msg_type == "send_text":
-                pane_id = msg["pane_id"]
+                pane_id = msg.get("pane_id")
                 request_id = msg.get("request_id")
 
                 def text_reply(payload):
@@ -4426,14 +4592,15 @@ async def handle_client(ws):
                     return text_reply({"type": "error", "message": message, "scope": "send_text",
                                        "pane_id": pane_id})
 
-                if pane_id not in known_panes:
-                    await ws.send(text_error("unknown pane_id"))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(text_error(pane_error))
                     continue
                 text = msg.get("text", "")
                 if not text or len(text) > 1000:
                     await ws.send(text_error("text empty or too long"))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 log.info("Text from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
                 audit("send_text", ip, device, pane_id, f"text={text!r}")
                 # The exit status used to be dropped here, so a send that never reached the pane
@@ -4455,9 +4622,10 @@ async def handle_client(ws):
             elif msg_type == "agent_prompt":
                 # Use 'herdr agent prompt' for proper submission (works with Codex, Claude, etc.)
                 request_id = msg.get("request_id")
-                pane_id = msg["pane_id"]
-                if pane_id not in known_panes:
-                    response = {"type": "error", "message": "unknown pane_id"}
+                pane_id = msg.get("pane_id")
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    response = {"type": "error", "message": pane_error}
                     if request_id:
                         response["request_id"] = request_id
                     await ws.send(json.dumps(response))
@@ -4469,7 +4637,7 @@ async def handle_client(ws):
                         response["request_id"] = request_id
                     await ws.send(json.dumps(response))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 log.info("Agent prompt from %s (%s): pane=%s text=%r", ip, device, pane_id, text[:100])
                 audit("agent_prompt", ip, device, pane_id, f"text={text[:100]!r}")
                 await asyncio.to_thread(run_herdr, "agent", "prompt", pane_id, text, remote=remote)
@@ -4492,11 +4660,15 @@ async def handle_client(ws):
                     await ws.send(json.dumps({"type": "error", "message": "pane_id, tab_id or workspace_id required"}))
                     continue
                 if target_kind == "pane":
-                    if ident not in known_panes:
-                        await ws.send(json.dumps({"type": "error", "message": "unknown pane_id"}))
+                    # A pane id is only unique per machine, so this resolution is the same one every
+                    # other pane-targeted message goes through: explicit host, or refuse if the id
+                    # names panes on two of them.
+                    key, pane_error = resolve_pane(msg)
+                    if key is None:
+                        await ws.send(json.dumps({"type": "error", "message": pane_error}))
                         continue
-                    remote = pane_remote_map.get(ident)
-                    shell = shell_pane_map.get(ident)
+                    remote = pane_remote_map.get(key)
+                    shell = shell_pane_map.get(key)
                     if shell is not None:
                         log.info("Focus from %s (%s): shell pane=%s", ip, device, ident)
                         audit("focus", ip, device, ident, f"shell pane={ident}")
@@ -4575,16 +4747,17 @@ async def handle_client(ws):
             elif msg_type == "rename_agent":
                 # herdr's own label for the pane, which is what `agents` reports as `label` and
                 # what every client shows as the card title. Nothing is typed into the agent.
-                pane_id = msg.get("pane_id", "")
-                if pane_id not in known_panes:
-                    await ws.send(json.dumps({"type": "error", "message": "unknown pane_id"}))
+                key, pane_error = resolve_pane(msg)
+                if key is None:
+                    await ws.send(json.dumps({"type": "error", "message": pane_error}))
                     continue
+                pane_id = key[1]
                 label = clean_label(msg.get("label", ""))
                 clear = bool(msg.get("clear"))
                 if not label and not clear:
                     await ws.send(json.dumps({"type": "error", "message": f"label empty, leading dash, or over {MAX_LABEL_LEN} chars"}))
                     continue
-                remote = pane_remote_map.get(pane_id)
+                remote = pane_remote_map.get(key)
                 log.info("Rename agent from %s (%s): pane=%s label=%r", ip, device, pane_id, label)
                 audit("rename_agent", ip, device, pane_id, f"label={label!r}" if label else "clear")
                 args = ("agent", "rename", pane_id, "--clear") if clear else ("agent", "rename", pane_id, label)

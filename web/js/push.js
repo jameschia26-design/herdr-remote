@@ -93,21 +93,30 @@ async function togglePush() {
 // message, because only a snapshot says which panes exist. A snapshot is the whole herd, so the
 // link is spent when the snapshot does not list its pane. A link kept for later would pull the
 // reader out of the session they opened next.
-let pendingPane = new URLSearchParams(location.search).get('pane');
+// The link names the host too now (`?pane=<id>&host=<host>`), because the pane behind a
+// notification can be on a machine other than this one and `w1:p2` exists on both. A link without
+// one is this machine's, which is what every link written before the host field says.
+let pendingPane = pushLinkTarget(new URLSearchParams(location.search));
 let herdSnapshotSeen = false;
+
+function pushLinkTarget(params) {
+  const id = params.get('pane');
+  return id ? paneKey(params.get('host'), id) : null;
+}
 
 function openPendingPane() {
   herdSnapshotSeen = true;
-  const id = pendingPane;
+  const key = pendingPane;
   pendingPane = null;
-  if (id && (agents.some(a => a.pane_id === id) || shellPane(id))) openTerminal(id);
+  const {host, id} = splitKey(key || '');
+  if (key && paneById(key)) openTerminal(paneKey(host, id));
 }
 
 function followPushLink(url) {
-  let id = null;
-  try { id = new URL(url, location.href).searchParams.get('pane'); } catch (e) { return; }
-  if (!id) return;
-  pendingPane = id;
+  let key = null;
+  try { key = pushLinkTarget(new URL(url, location.href).searchParams); } catch (e) { return; }
+  if (!key) return;
+  pendingPane = key;
   if (herdSnapshotSeen) openPendingPane();
 }
 

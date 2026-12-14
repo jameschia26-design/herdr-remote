@@ -191,7 +191,7 @@ function mirrorTick() {
 function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
-  activePane = null; clearInterval(refreshInterval); markOpenCard(); resetOlder();
+  hideActivePane(); clearInterval(refreshInterval); markOpenCard(); resetOlder();
   renderMoreRow();
   document.getElementById('terminalView').classList.remove('active');
   document.getElementById('agentListView').style.display = '';
@@ -230,7 +230,7 @@ let paneLines = PANE_LINES_BASE;
 // 594, 938, 1262, 1267, 1400, 1662, 8439), a later one had all 9 reporting 0 -- same host, same
 // herdr, and w5:p1 is in both sets.
 function paneScrollback() {
-  const a = paneById(activePane);
+  const a = paneById(activePaneKey());
   return a ? a.scrollback : undefined;
 }
 // Rows in the page on screen, the window that fetched it, and whether a bigger read has proved
@@ -281,7 +281,7 @@ function refreshPane() {
   // tick before paneLines can grow past it.
   const request = {
     type: 'read_pane',
-    pane_id: activePane,
+    ...paneFields(activePaneKey()),
     lines: paneLines,
     format: 'ansi',
     source: 'recent',
@@ -289,7 +289,7 @@ function refreshPane() {
   // One extra CLI call on the relay -- one SSH round trip for a remote host -- so it is asked
   // once per terminal, not on the 3s mirror tick. A directory does not identify a shell pane;
   // "zsh" versus "vim" versus an hour-old build does.
-  if (shellPane(activePane) && !paneProcess[activePane]) request.process = true;
+  if (shellPane(activePaneKey()) && !paneProcess[activePaneKey()]) request.process = true;
   ws.send(JSON.stringify(request));
 }
 // Back to the live screen, and the only way back once the reader has paged into scrollback. The
@@ -356,7 +356,7 @@ function olderOffered() {
   if (!activePane) return false;
   // A pane with an agent is a full-screen app, every time. A shell keeps its terminal ring, and only
   // reaches this fallback once a read has proved that ring is one screen (or absent).
-  if (agents.find(a => a.pane_id === activePane)) return true;
+  if (agentByKey(activePaneKey())) return true;
   return paneExhausted && paneRows <= ONE_SCREEN_ROWS;
 }
 function olderBox() {
@@ -377,7 +377,7 @@ function loadOlderConversation() {
   older_.loading = true;
   renderOlder();
   ws.send(JSON.stringify({
-    type: 'get_history', pane_id: activePane, limit: OLDER_PAGE, include_tools: true,
+    type: 'get_history', ...paneFields(activePaneKey()), limit: OLDER_PAGE, include_tools: true,
     for: 'older', ...(older_.turns.length ? { before: older_.turns[0].uuid } : {}),
   }));
 }
@@ -537,7 +537,7 @@ function loadHistory(before) {
     renderHistory();
   }
   ws.send(JSON.stringify({
-    type: 'get_history', pane_id: activePane, limit: HISTORY_PAGE,
+    type: 'get_history', ...paneFields(activePaneKey()), limit: HISTORY_PAGE,
     include_tools: history_.tools, ...(before ? { before } : {}),
   }));
 }
@@ -973,7 +973,7 @@ function renameItem() {
       // `herdr agent rename`, which sets the label every client shows. The old path typed
       // `/rename <name>` into the pane, and claude has no such command -- it landed in the
       // composer as literal text for the operator to clear by hand.
-      ws.send(JSON.stringify({ type: 'rename_agent', pane_id: contextTarget.id, label: newName }));
+      ws.send(JSON.stringify({ type: 'rename_agent', ...paneFields(contextTarget.id), label: newName }));
     }
     if (window.cue) cue('success');
   }
@@ -992,7 +992,7 @@ function closeItem() {
 
 function interruptAgent() {
   if (!contextTarget || contextTarget.type !== 'agent') return;
-  if (ws) ws.send(JSON.stringify({ type: 'send_keys', pane_id: contextTarget.id, keys: ['Escape'] }));
+  if (ws) ws.send(JSON.stringify({ type: 'send_keys', ...paneFields(contextTarget.id), keys: ['Escape'] }));
   if (window.cue) cue('toggle');
   hideContextMenu();
 }
@@ -1024,21 +1024,23 @@ function sendText() {
   // closed every time the page sleeps -- so keep the text rather than clearing it into nothing.
   if(!ws||ws.readyState!==WebSocket.OPEN){showSendError('Not connected. Your text is still here.');return;}
   hideSendError();
-  lastSent={pane_id:activePane,text};
-  const agent=agents.find(a=>a.pane_id===activePane);
-  if (!agent && shellPane(activePane)) {
+  // The pane these words were aimed at, as host|pane_id, so a refusal that arrives after a switch
+  // is recognised as one for another pane and does not put them back in the wrong box.
+  lastSent={pane:activePaneKey(),text};
+  const agent=agentByKey(activePaneKey());
+  if (!agent && shellPane(activePaneKey())) {
     // One message rather than send_text + Enter: the relay runs both halves and audits it as
     // respond_shell, which is the line that says a command was run rather than text typed.
-    ws.send(JSON.stringify({type:'respond',pane_id:activePane,text}));
+    ws.send(JSON.stringify({type:'respond',...paneFields(activePaneKey()),text}));
     i.value=''; collapseComposer();
     setTimeout(refreshPane,400);
     return;
   }
   if(agent&&agent.status==='blocked') {
-    ws.send(JSON.stringify({type:'respond',pane_id:activePane,prompt_id:agent.prompt_id,text}));
+    ws.send(JSON.stringify({type:'respond',...paneFields(activePaneKey()),prompt_id:agent.prompt_id,text}));
   } else {
-    ws.send(JSON.stringify({type:'send_text',pane_id:activePane,text}));
-    ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:['Enter']}));
+    ws.send(JSON.stringify({type:'send_text',...paneFields(activePaneKey()),text}));
+    ws.send(JSON.stringify({type:'send_keys',...paneFields(activePaneKey()),keys:['Enter']}));
   }
   i.value=''; collapseComposer(); setTimeout(refreshPane,500);
 }
@@ -1055,7 +1057,8 @@ function hideSendError(){document.getElementById('sendError').hidden=true;}
 // The relay refused or failed the text the box last sent: put it back, unless the reader has
 // already started typing something else, and say why.
 function restoreUnsentText(msg){
-  if(!lastSent||lastSent.pane_id!==msg.pane_id||activePane!==msg.pane_id)return;
+  if(!lastSent||activePaneKey()!==lastSent.pane
+     ||paneKey(msg.host,msg.pane_id)!==lastSent.pane)return;
   const i=document.getElementById('termInput');
   if(!i.value)i.value=lastSent.text;
   lastSent=null;
@@ -1063,6 +1066,6 @@ function restoreUnsentText(msg){
     ? 'The agent is showing a menu this app cannot read. Answer it with the keys, then send again.'
     : 'Not delivered: '+(msg.message||'unknown error')+'. Your text is back in the box.');
 }
-function sendKey(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:[k]}));setTimeout(refreshPane,300);}
-function sendKeys(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:k}));setTimeout(refreshPane,300);}
+function sendKey(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',...paneFields(activePaneKey()),keys:[k]}));setTimeout(refreshPane,300);}
+function sendKeys(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',...paneFields(activePaneKey()),keys:k}));setTimeout(refreshPane,300);}
 

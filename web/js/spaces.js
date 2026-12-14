@@ -98,8 +98,9 @@ function renderHostNotice() {
 // view on a regular-width touch screen), but cheap enough to keep true everywhere.
 function markOpenCard() {
   for (const el of document.querySelectorAll('#agents [data-pane-id]')) {
-    if (el.dataset.paneId === activePane) el.setAttribute('aria-current', 'true');
-    else el.removeAttribute('aria-current');
+    if (paneKey(el.dataset.paneHost, el.dataset.paneId) === activePaneKey()) {
+      el.setAttribute('aria-current', 'true');
+    } else el.removeAttribute('aria-current');
   }
 }
 
@@ -300,10 +301,11 @@ function bindRowHandlers() {
   });
   // Bind to agents
   document.querySelectorAll('[data-pane-id]').forEach(el => {
-    const id = el.dataset.paneId;
+    // The key, not the bare id: two hosts can each have a `w1:p2`, and the row carries which one.
+    const key = paneKey(el.dataset.paneHost, el.dataset.paneId);
     const name = el.dataset.agentName;
-    activateOn(el, () => openTerminal(id));
-    setupLongPress(el, 'agent', id, name);
+    activateOn(el, () => openTerminal(key));
+    setupLongPress(el, 'agent', key, name);
   });
 }
 

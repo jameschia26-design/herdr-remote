@@ -46,7 +46,7 @@ function queueUploads(files) {
       showSendError('Too large: ' + file.name + ' is over ' + Math.round(uploadMaxBytes / 1048576) + ' MB.');
       continue;
     }
-    uploadQueue.push({file, pane: activePane});
+    uploadQueue.push({file, pane: activePaneKey()});
     uploadBatch.total++;
     queued++;
   }
@@ -67,7 +67,7 @@ function startNextUpload() {
   uploadBatch.done++;
   uploadCurrent = {id: newUploadId(), file: next.file, pane: next.pane, offset: 0, seq: 0, awaiting: 0};
   renderUploadBusy();
-  ws.send(JSON.stringify({type: 'upload_start', pane_id: next.pane, upload_id: uploadCurrent.id,
+  ws.send(JSON.stringify({type: 'upload_start', ...paneFields(next.pane), upload_id: uploadCurrent.id,
     name: next.file.name, size: next.file.size}));
 }
 
@@ -122,7 +122,7 @@ function handleUploadMessage(msg) {
   }
   uploadCurrent = null;
   const failure = 'Upload failed: ' + (msg.error || 'unknown error') + '. Your text is still in the box.';
-  if (u.pane !== activePane) holdUploadResult(u, msg.ok ? msg.path : null, failure);
+  if (u.pane !== activePaneKey()) holdUploadResult(u, msg.ok ? msg.path : null, failure);
   else if (msg.ok) insertAtCaret(msg.path);
   else showSendError(failure);
   startNextUpload();

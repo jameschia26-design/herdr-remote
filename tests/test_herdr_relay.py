@@ -222,7 +222,7 @@ class RelayPaneStateTests(unittest.TestCase):
             self.assertEqual(cached, {"pane_id": "active-pane", "remote": None})
 
     def test_audit_detail_is_truncated_to_what_the_security_doc_promises(self):
-        """SECURITY.md: what a client writes is audited, but only the first 120 characters."""
+        """SECURITY.md: audit() truncates the whole detail string, prefix and repr included."""
         with loaded_relay() as relay:
             with mock.patch.object(relay, "audit_log") as audit_log:
                 relay.audit("respond_shell", "127.0.0.1", "pytest", "w1:p1", "text=" + "x" * 200)
@@ -890,6 +890,27 @@ class RelaySessionSwitchTests(unittest.TestCase):
             # The poll must not repopulate state cleared by the switch.
             self.assertEqual(relay.last_statuses, {})
 
+    def test_a_switch_during_get_all_panes_does_not_repopulate_pane_maps(self):
+        # The existing test lands the switch during broadcast, which is already after
+        # update_pane_maps. The listing itself is another await in front of it: a switch there
+        # refills known_panes/agent_cache from the OLD session before any later check runs, so the
+        # next poll routes commands by a pane map the switch had just cleared.
+        with loaded_relay() as relay:
+            agents = [{"pane_id": "w1:p1", "agent": "claude", "status": "idle",
+                       "cwd": "/tmp/x", "project": "x", "host": "local", "remote": None}]
+
+            def listing_then_switch():
+                relay.reset_pane_state()          # simulates a switch landing mid-listing
+                return agents, []
+
+            with mock.patch.object(relay, "get_all_panes", side_effect=listing_then_switch), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock()):
+                asyncio.run(relay._poll_once())
+
+            self.assertEqual(relay.known_panes, set())
+            self.assertEqual(relay.agent_cache, {})
+            self.assertEqual(relay.last_statuses, {})
+
     def test_stale_poll_bails_after_blocked_broadcast_without_leaking_second_pane(self):
         # Two blocked panes: the first pane's broadcast is where the switch
         # lands. Without the post-broadcast/post-push generation check, the
@@ -945,6 +966,33 @@ class RelaySessionSwitchTests(unittest.TestCase):
             # The prompt is still forgotten, so the next block counts as new and does notify.
             self.assertNotIn("w1:p1", relay.last_blocked_prompts)
             self.assertEqual(relay.last_statuses, {"w1:p1": "idle"})
+
+    def test_a_shell_flip_forgets_the_blocked_prompt_so_the_next_block_notifies(self):
+        # The stale sweep only forgets panes that disappear. A pane can instead stop reporting a
+        # harness and later report one again -- `pi` typed into a new tab's shell and later exited,
+        # or an agent restarted in the same pane. Kept across that flip, the old fingerprint makes
+        # the next block read as an update: broadcast, and no push. Nobody is told.
+        with loaded_relay() as relay:
+            blocked = [_pane("w1:p1", status="blocked", agent="claude", project="x", cwd="/tmp/x")]
+            shell = [_pane("w1:p1")]
+            push = mock.AsyncMock()
+
+            with mock.patch.object(relay, "get_all_panes",
+                                   side_effect=[(blocked, []), ([], shell), (blocked, [])]), \
+                 mock.patch.object(relay, "read_pane", return_value="Deploy to prod?"), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "send_web_push", new=push):
+                asyncio.run(relay._poll_once())
+                self.assertIn("w1:p1", relay.last_blocked_prompts)
+
+                asyncio.run(relay._poll_once())        # the pane is a shell now
+                self.assertNotIn("w1:p1", relay.last_blocked_prompts)
+                self.assertNotIn("w1:p1", relay.last_statuses)
+
+                asyncio.run(relay._poll_once())        # an agent is back, and blocked again
+
+            # Two blocks, two notifications: the second must not be called an update.
+            self.assertEqual(push.await_count, 2)
 
     def test_stale_event_does_not_reseed_blocked_prompt_after_switch(self):
         # A queued agent_event that is already in hand (past reset's queue

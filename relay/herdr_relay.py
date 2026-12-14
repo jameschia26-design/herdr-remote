@@ -1850,6 +1850,14 @@ def update_pane_maps(agents, shells=()):
         # agent_cache believes an agent is in front. Evict on sight, same as the side above.
         pane_session_map.pop(pane_id, None)
         agent_cache.pop(pane_id, None)
+        # Same rule for the two records that decide whether a later block is a NEW notification:
+        # a fingerprint kept across the shell flip makes the next block in this pane id look like
+        # an update, so the poll re-broadcasts it and skips the web push -- nobody is told.
+        last_blocked_prompts.pop(pane_id, None)
+        # last_statuses has no reader left (grep: only written and cleared), so dropping it changes
+        # no behaviour today; it goes because it is the same stale record class as the two above,
+        # and a future reader must not inherit a status from the harness that has gone.
+        last_statuses.pop(pane_id, None)
         activity_ensure(pane.get("host", "local"), pane_id)
     activity_note_statuses(agents)
 
@@ -3305,6 +3313,12 @@ async def _poll_once():
         for a in agents:
             if (a.get("host", "local"), a["pane_id"]) in probed:
                 a["status"] = "blocked"
+        if gen != POLL_GENERATION:
+            # A session switch landed while the listings (and the probe) were in flight. Refuse the
+            # stale listing BEFORE update_pane_maps, which would otherwise repopulate the
+            # session-local maps reset_pane_state just cleared and route commands to the old
+            # session's agent. The later checks stay: a switch can land after this point too.
+            return
         update_pane_maps(agents, shells)
         # Always broadcast (even empty list) so clients stay in sync
         spaces = await asyncio.to_thread(refresh_spaces)

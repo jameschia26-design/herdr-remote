@@ -81,7 +81,12 @@ free-text answer or show an approval prompt, which is exactly what the agent-pan
 - With it on, relay access is shell access to every host the relay polls, including everything in
   `HERDR_REMOTES`. Treat the relay token as you would an SSH key.
 - Shell commands are audited under `respond_shell` with the client IP, the device string and the
-  full text, separately from agent responses.
+  text -- but only the first 120 characters of it: `audit()` in `relay/herdr_relay.py` truncates
+  every detail to 120 characters, so a longer command is only partly recorded there.
+- Typed text and keystrokes reach a shell pane through the ordinary controls as well, and they are
+  audited under the action they arrive as: `send_text` records the text, `send_keys` records the
+  keys. Text sent that way is not a command on its own, but a following `send_keys` Enter runs it,
+  so the same shell access is audited under those two names rather than `respond_shell`.
 
 ## What the relay can write
 

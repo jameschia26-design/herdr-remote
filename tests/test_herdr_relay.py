@@ -221,6 +221,14 @@ class RelayPaneStateTests(unittest.TestCase):
                 cached.pop(stamp, None)
             self.assertEqual(cached, {"pane_id": "active-pane", "remote": None})
 
+    def test_audit_detail_is_truncated_to_what_the_security_doc_promises(self):
+        """SECURITY.md: what a client writes is audited, but only the first 120 characters."""
+        with loaded_relay() as relay:
+            with mock.patch.object(relay, "audit_log") as audit_log:
+                relay.audit("respond_shell", "127.0.0.1", "pytest", "w1:p1", "text=" + "x" * 200)
+            entry = json.loads(audit_log.info.call_args[0][0])
+            self.assertEqual(len(entry["detail"]), 120)
+
 
 class RelayProjectNameTests(unittest.TestCase):
     """A remote pane's folder name, read from whichever OS the pane is on.
@@ -839,6 +847,16 @@ class RelaySessionSwitchTests(unittest.TestCase):
             self.assertIn("sentinel-client", relay.clients)
             self.assertEqual(len(relay.push_subscriptions), 1)
             self.assertEqual(relay.POLL_GENERATION, before + 1)
+
+    def test_reset_pane_state_clears_session_refs(self):
+        # The docstring says all pane-keyed state; pane_id is session-local, so a retained ref
+        # answers a history read in the new session with the old one's transcript.
+        with loaded_relay() as relay:
+            relay.pane_session_map["w1:p1"] = {"kind": "id", "value": "abc-123", "agent": "claude"}
+
+            relay.reset_pane_state()
+
+            self.assertEqual(relay.pane_session_map, {})
 
     def test_switch_does_not_leak_blocked_prompt_across_sessions(self):
         # w1:p1 exists in every session. update_pane_maps only prunes panes
@@ -3633,6 +3651,39 @@ class RelayPaneFieldTests(unittest.TestCase):
             relay.pane_session_map["gone"] = {"kind": "id", "value": "abc-123"}
             relay.update_pane_maps([])
             self.assertNotIn("gone", relay.pane_session_map)
+
+    def test_a_pane_that_flips_to_a_shell_drops_its_session_ref(self):
+        """agent -> shell keeps the pane id, so the stale sweep can never see it.
+
+        Without an eviction on sight the recorded ref and the cached agent record outlive the
+        harness, and the history handler serves a transcript for a pane that no longer runs it.
+        """
+        pane_id = "w0:p1"
+        with loaded_relay() as relay:
+            relay.update_pane_maps([{"pane_id": pane_id, "agent": "claude", "remote": None,
+                                     "host": "local"}])
+            relay.pane_session_map[pane_id] = {"kind": "id", "value": "abc-123",
+                                               "agent": "claude"}
+
+            # Same pane, now reporting no harness -- still listed, so not stale.
+            relay.update_pane_maps([], [{"pane_id": pane_id, "remote": None, "host": "local"}])
+
+            self.assertNotIn(pane_id, relay.pane_session_map)
+            self.assertNotIn(pane_id, relay.agent_cache)
+
+            seen = []
+
+            def fake_history(session, **kwargs):
+                seen.append(session)
+                return {"messages": [], "total": 0, "has_more": False, "title": "",
+                        "agent": "", "file_truncated": False, "unavailable": "no-session"}
+
+            ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id})])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.transcript, "history", side_effect=fake_history):
+                asyncio.run(relay.handle_client(ws))
+            # No ref in hand, so no transcript is even looked for.
+            self.assertEqual(seen, [None])
 
     def test_get_history_reports_why_it_has_nothing_and_spawns_nothing(self):
         """A pane that names no session gets that as the answer -- not a bare empty list, which

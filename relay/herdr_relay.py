@@ -1843,6 +1843,13 @@ def update_pane_maps(agents, shells=()):
         pane_remote_map[pane_id] = pane.get("remote")
         known_panes.add(pane_id)
         shell_pane_map[pane_id] = pane
+        # The mirror image of the pop above, and for the same reason: this pane is still here, so
+        # the stale sweep below cannot see it, but it no longer reports a harness. Its session ref
+        # and cached agent record were earned by the harness that has gone -- kept, the history
+        # handler serves a transcript for a pane that no longer runs it, and every reader of
+        # agent_cache believes an agent is in front. Evict on sight, same as the side above.
+        pane_session_map.pop(pane_id, None)
+        agent_cache.pop(pane_id, None)
         activity_ensure(pane.get("host", "local"), pane_id)
     activity_note_statuses(agents)
 
@@ -1892,6 +1899,9 @@ def reset_pane_state():
     # pane_id is session-local, so a shell record from the old session would otherwise make a
     # same-named pane in the new one route as a shell: raw text plus Enter, no question guard.
     shell_pane_map.clear()
+    # Same reason as the three above it: pane_id is session-local, so a ref recorded for the
+    # session being left would answer a history read in the new one with the old transcript.
+    pane_session_map.clear()
     last_statuses.clear()
     last_blocked_prompts.clear()
     _session_list_cache.clear()
